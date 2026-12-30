@@ -2,48 +2,44 @@
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.0-blue)
-![Next.js](https://img.shields.io/badge/Next.js-16.1.2-black)
+![React](https://img.shields.io/badge/React-19-61dafb)
 ![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-orange)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4.0-38bdf8)
 
-**Pulse** is a high-performance, serverless audio meeting platform. It leverages the global edge network of **Cloudflare Workers** and **Durable Objects** to deliver low-latency, real-time compressed audio streaming, screen sharing, and ephemeral chat without traditional backend servers.
+**Pulse** is a high-performance, serverless audio meeting platform deployed as a **single Cloudflare Worker** at [`pulse.chames.dev`](https://pulse.chames.dev). It combines a Next.js App Router frontend (powered by **vinext** and **Workers Static Assets**) with a **Durable Objects** WebSocket server at `/ws` in one unified deployment managed by the **Cloudflare CLI (`cf`)**.
 
 ## 🚀 Features
 
+- **📦 Single-Worker Full-Stack Deployment**: One Cloudflare Worker serves the web UI, static assets, and `/ws/*` Durable Object WebSocket streams on the same origin (`pulse.chames.dev`).
 - **🎙️ Compressed Low-Latency Audio**: Uses native **WebCodecs Opus** (`48 kHz`, `20 ms` VoIP frames, DTX & in-band FEC) for **~93% bandwidth reduction** vs raw PCM, with automatic fallback to pure-TypeScript **IMA-ADPCM** (`16 kHz`, **~88% reduction**) and legacy **Int16 PCM**.
-- **🤝 Dynamic Codec Negotiation**: The `MeetingRoom` Durable Object automatically negotiates the highest common codec across connected peers, seamlessly downgrades when constrained/legacy clients join, and upgrades back when they leave.
+- **🤝 Dynamic Codec Negotiation**: The `MeetingRoom` Durable Object negotiates the highest common codec across connected peers, seamlessly downgrades when constrained/legacy clients join, and upgrades back when they leave.
 - **🛡️ Packet Loss & Congestion Resilience**: Per-speaker decoding and Web Audio mixing with sequence tracking, packet loss concealment (PLC) for minor gaps, adaptive jitter buffering, and WebSocket send-buffer backpressure protection.
 - **📊 Live Audio Telemetry**: Built-in settings popover displaying active codec, sample rate, frame duration, live TX/RX kbps, estimated bandwidth savings vs PCM, and packet-loss counters.
-- **⚡ Serverless Edge Architecture**: Runs on Cloudflare Workers and Durable Objects with zero persistent media storage.
-- **🖥️ Screen Sharing & Ephemeral Chat**: Live MediaSource screen sharing and text/image room chat.
+- **🖥️ Screen Sharing & Ephemeral Chat**: Live MediaSource screen sharing and text/image room chat with no persistent media storage.
 
 ## 🛠️ Technology Stack
 
-### Frontend (`web/`)
-- **Framework**: [Next.js 16](https://nextjs.org/) (App Router) & React 19
-- **Language**: TypeScript
-- **Styling**: [Tailwind CSS 4](https://tailwindcss.com/)
+- **Runtime & Deployment**: [Cloudflare Workers](https://workers.cloudflare.com/), [Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/), [Durable Objects](https://developers.cloudflare.com/durable-objects/) (SQLite-backed `MeetingRoom`), and [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) with typed `cloudflare.config.ts`
+- **Web Framework**: [vinext](https://github.com/cloudflare/vinext) (Next.js App Router on Vite 8 + `@cloudflare/vite-plugin`), React 19, TypeScript, Tailwind CSS 4
 - **Audio Capture**: Web Audio API `AudioWorklet` (`20 ms` Float32 framing)
 - **Audio Compression**:
   - **Primary**: Native [WebCodecs API](https://developer.mozilla.org/en-US/docs/Web/API/WebCodecs_API) (`AudioEncoder` / `AudioDecoder` with Opus VoIP profile)
   - **Universal Fallback**: Pure-TypeScript self-contained 4-bit **IMA-ADPCM** (`16 kHz` wideband speech)
   - **Legacy Fallback**: Int16 PCM (framed `AUDIO_FRAME` and legacy unframed `AUDIO`)
 - **Audio Playback**: Per-speaker Web Audio API mixer (`AudioContext` + adaptive jitter buffer + PLC)
-- **Testing**: Vitest
-
-### Backend (`worker/`)
-- **Runtime**: [Cloudflare Workers](https://workers.cloudflare.com/)
-- **State & Coordination**: [Cloudflare Durable Objects](https://developers.cloudflare.com/durable-objects/) (`MeetingRoom`)
-- **Protocol**: Binary WebSocket framing with room-level codec negotiation
-- **Testing**: Vitest + `@cloudflare/vitest-plugin`
+- **Testing**: Vitest (frontend audio modules) + `@cloudflare/vitest-plugin` (`workerd` Durable Object integration tests)
 
 ## 🏗️ Architecture & Audio Protocol
 
+### Single-Worker Request Routing (`worker/index.ts`)
+- **`/ws` & `/ws/*`**: Routed via `ctx.exports.MeetingRoom.getByName(roomName)` directly to the room's `MeetingRoom` Durable Object (`wss://pulse.chames.dev/ws/room/<roomId>`).
+- **All other routes**: Delegated to `vinext/server/fetch-handler` with Workers Static Assets (`ASSETS`).
+
 ### Streaming Pipeline
-1. **Capability Probing & Handshake**: On WebSocket connect, each client probes local WebCodecs `AudioEncoder` and `AudioDecoder` Opus support and sends `AUDIO_CAPABILITIES` immediately before `JOIN_REQUEST`.
+1. **Capability Probing & Handshake**: On WebSocket connect to `/ws/room/<roomId>`, each client probes local WebCodecs `AudioEncoder` and `AudioDecoder` Opus support and sends `AUDIO_CAPABILITIES` immediately before `JOIN_REQUEST`.
 2. **Room Negotiation (`MeetingRoom` DO)**: The Durable Object computes the highest-priority codec supported by every connected peer's decoder (`opus` → `adpcm-ima` → `pcm-int16`) and broadcasts `AUDIO_CONFIG`. Clients connecting without `AUDIO_CAPABILITIES` are detected deterministically as legacy PCM-only peers.
-3. **Capture & Compression**: `web/public/audio-processor.js` emits `20 ms` `Float32Array` chunks over transferable buffers. The active encoder resamples if needed, compresses the frame, wraps it in a `14-byte` binary header (`STREAM_TYPES.AUDIO_FRAME`), and drops stale frames under WebSocket congestion (`bufferedAmount > 16 KB`).
-4. **Edge Relay**: The `MeetingRoom` Durable Object forwards binary audio frames directly to all other connected sockets in the room.
+3. **Capture & Compression**: `public/audio-processor.js` emits `20 ms` `Float32Array` chunks over transferable buffers. The active encoder resamples if needed, compresses the frame, wraps it in a `14-byte` binary header (`STREAM_TYPES.AUDIO_FRAME`), and drops stale frames under WebSocket congestion (`bufferedAmount > 16 KB`).
+4. **Edge Relay**: `MeetingRoom` forwards binary audio frames directly to all other connected sockets in the room.
 5. **Per-Speaker Decode & Playback**: Receivers maintain an isolated decoder, `uint16` sequence tracker, and playback cursor per `userId`, handling out-of-order drops, 1–3 frame fade concealment (PLC), talkspurt resync on `KEYFRAME`, mid-call codec switches, and runtime codec-failure fallback renegotiation.
 
 ### Codec Comparison
@@ -78,115 +74,94 @@ All WebSocket messages share a `37-byte` outer envelope: `[UserId (36B UTF-8 UUI
 
 ```bash
 pulse/
-├── web/                              # Next.js Frontend
-│   ├── app/
-│   │   ├── meeting/[mid]/page.tsx    # Meeting room page
-│   │   └── page.tsx                  # Landing / Join / Host page
-│   ├── components/
-│   │   ├── audioHandler.tsx          # Dock controls & live audio telemetry popover
-│   │   ├── Chat.tsx                  # Ephemeral text & image chat
-│   │   ├── ScreenSharePlayer.tsx     # MediaSource screen share playback
-│   │   └── constants.ts              # Shared protocol & audio constants
-│   ├── hooks/
-│   │   ├── useAudioController.ts     # Mic capture, encoding, playback & stats
-│   │   ├── useMeetingSocket.ts       # WebSocket lifecycle, handshake & backpressure
-│   │   └── useScreenShare.ts         # Screen share capture
-│   ├── modules/
-│   │   ├── protocol.ts               # Binary packet encoders & parsers
-│   │   └── audio/
-│   │       ├── adpcm.ts              # Pure-TS self-contained 4-bit IMA-ADPCM codec
-│   │       ├── capabilities.ts       # WebCodecs capability probing & fallback helpers
-│   │       ├── codecs.ts             # Unified Opus / IMA-ADPCM / PCM encoder & decoder adapters
-│   │       ├── framing.ts            # 14-byte audio frame serialization & sequence math
-│   │       ├── receiver.ts           # Per-speaker receiver, PLC & Web Audio sink
-│   │       ├── resampler.ts          # Float32 resampling, Int16 conversion & RMS
-│   │       ├── types.ts              # Audio protocol & telemetry types
-│   │       └── __tests__/            # Vitest suites (framing, codecs, receiver/PLC)
-│   ├── public/
-│   │   └── audio-processor.js        # AudioWorklet capture processor (20 ms Float32 frames)
-│   ├── vitest.config.mts
-│   └── package.json
-└── worker/                           # Cloudflare Worker Backend
-    ├── src/
-    │   ├── index.ts                  # Worker entry & room router
-    │   ├── meetingRoom.ts            # Durable Object room relay & codec negotiation
-    │   ├── audioNegotiation.ts       # Room codec intersection & fallback negotiation
-    │   ├── constants.ts              # Worker stream type constants
-    │   └── __tests__/                # Vitest + Cloudflare runtime DO integration tests
-    ├── vitest.config.ts
-    ├── wrangler.toml
-    └── package.json
+├── cloudflare.config.ts              # Typed Cloudflare CLI (`cf`) Worker, DO & domain config
+├── vite.config.ts                    # Vite 8 + vinext + @cloudflare/vite-plugin config
+├── app/
+│   ├── meeting/[mid]/page.tsx        # Meeting room page
+│   ├── layout.tsx                    # Root layout
+│   └── page.tsx                      # Landing / Join / Host page
+├── components/
+│   ├── audioHandler.tsx              # Dock controls & live audio telemetry popover
+│   ├── Chat.tsx                      # Ephemeral text & image chat
+│   ├── ScreenSharePlayer.tsx         # MediaSource screen share playback
+│   └── constants.ts                  # Shared protocol & audio constants
+├── hooks/
+│   ├── useAudioController.ts         # Mic capture, encoding, playback & stats
+│   ├── useMeetingSocket.ts           # Same-origin /ws WebSocket lifecycle & backpressure
+│   └── useScreenShare.ts             # Screen share capture
+├── modules/
+│   ├── protocol.ts                   # Binary packet encoders & parsers
+│   └── audio/
+│       ├── adpcm.ts                  # Pure-TS self-contained 4-bit IMA-ADPCM codec
+│       ├── capabilities.ts           # WebCodecs capability probing & fallback helpers
+│       ├── codecs.ts                 # Unified Opus / IMA-ADPCM / PCM encoder & decoder adapters
+│       ├── framing.ts                # 14-byte audio frame serialization & sequence math
+│       ├── receiver.ts               # Per-speaker receiver, PLC & Web Audio sink
+│       ├── resampler.ts              # Float32 resampling, Int16 conversion & RMS
+│       ├── types.ts                  # Audio protocol & telemetry types
+│       └── __tests__/                # Frontend Vitest suites (framing, codecs, receiver/PLC)
+├── public/
+│   └── audio-processor.js            # AudioWorklet capture processor (20 ms Float32 frames)
+├── worker/
+│   ├── index.ts                      # Unified Worker entry (/ws -> DO, rest -> vinext)
+│   ├── wsEntry.ts                    # /ws router & MeetingRoom export
+│   ├── meetingRoom.ts                # Durable Object room relay & codec negotiation
+│   ├── audioNegotiation.ts           # Room codec intersection & fallback negotiation
+│   ├── constants.ts                  # Worker stream type constants
+│   └── __tests__/                    # Vitest + Cloudflare runtime DO integration tests
+├── vitest.config.mts                 # Frontend test config
+├── vitest.worker.config.mts          # Cloudflare Workers runtime test config
+└── package.json
 ```
 
 ## ⚡ Getting Started
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v20+)
-- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) (`npx wrangler` included in `worker/`)
-- Cloudflare Account (for deployment)
+- [Node.js](https://nodejs.org/) (v22.18+)
+- [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) (`npm i -g cf` or local `npx cf`)
+- Cloudflare Account
 
-### Installation
+### Local Development
 
-1. **Clone the repository**
-   ```bash
-   git clone https://github.com/chamesh2019/pulse.git
-   cd pulse
-   ```
+```bash
+git clone https://github.com/chamesh2019/pulse.git
+cd pulse
+npm install
 
-2. **Setup Backend (Worker)**
-   ```bash
-   cd worker
-   npm install
+# Starts both the App Router UI and local /ws MeetingRoom Durable Object on http://localhost:3001
+npm run dev
+```
 
-   # Start local development server (http://localhost:8787)
-   npm run dev
-   ```
-
-3. **Setup Frontend (Web)**
-   Open a new terminal:
-   ```bash
-   cd web
-   npm install
-   ```
-
-4. **Configure Environment**
-   Create a `.env.local` file in the `web` directory:
-   ```env
-   NEXT_PUBLIC_API_URL=ws://localhost:8787
-   ```
-
-5. **Start Frontend**
-   ```bash
-   npm run dev
-   ```
-   Visit `http://localhost:3000`.
+By default, WebSockets connect on the same origin to `ws://localhost:3001/ws/room/<roomId>` in dev and `wss://pulse.chames.dev/ws/room/<roomId>` in production. Set `NEXT_PUBLIC_API_URL` only if you want to override the WebSocket host.
 
 ## 🧪 Testing
 
-Both frontend audio modules and backend Durable Object negotiation have automated Vitest test suites:
-
 ```bash
-# Run frontend framing, codec compression, compatibility & packet-loss tests
-cd web
+# Run all tests (frontend audio suites + workerd Durable Object integration tests)
 npm test
 
-# Run Cloudflare Worker & Durable Object negotiation integration tests
-cd worker
-npm test
+# Or run separately
+npm run test:web
+npm run test:worker
 ```
 
 ## 🚀 Deployment
 
-### Backend
-Deploy your worker to Cloudflare:
-```bash
-cd worker
-npx wrangler deploy
-```
+Sign in with the Cloudflare CLI once, then build and deploy the unified Worker to `pulse.chames.dev`:
 
-### Frontend
-Deploy your Next.js app (Vercel, Cloudflare Pages/Workers, etc.). Update `NEXT_PUBLIC_API_URL` in your production environment to point to your deployed Worker URL (e.g., `wss://pulse.yourname.workers.dev`).
+```bash
+cf auth login
+
+# Generate Worker runtime & binding types
+npm run types
+
+# Build into .cloudflare/output/v1/
+npm run build
+
+# Deploy Worker, static assets, MeetingRoom Durable Object & pulse.chames.dev custom domain
+npm run deploy
+```
 
 ## 🤝 Contributing
 

@@ -11,21 +11,31 @@ import {
 } from "./audioNegotiation";
 import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "./constants";
 
-export interface Env {
-    MEETING_ROOM: DurableObjectNamespace;
-}
-
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-export class MeetingRoom extends DurableObject {
+function toUint8Array(data: unknown): Uint8Array | null {
+    if (data instanceof Uint8Array) return data;
+    if (ArrayBuffer.isView(data)) {
+        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    }
+    if (
+        data instanceof ArrayBuffer ||
+        Object.prototype.toString.call(data) === "[object ArrayBuffer]"
+    ) {
+        return new Uint8Array(data as ArrayBuffer);
+    }
+    return null;
+}
+
+export class MeetingRoom extends DurableObject<unknown> {
 
     sessions: Set<WebSocket> = new Set();
     users: Map<WebSocket, { userID: string, username: string }> = new Map();
     audioCapabilities: Map<WebSocket, AudioCapabilities> = new Map();
     currentAudioConfig: NegotiatedAudioConfig = defaultAudioConfig("initial");
 
-    constructor(ctx: DurableObjectState, env: Env) {
+    constructor(ctx: DurableObjectState, env: unknown) {
         super(ctx, env);
     }
 
@@ -78,105 +88,19 @@ export class MeetingRoom extends DurableObject {
     activeScreenShareMimeType: string | null = null;
 
     handleSession(session: WebSocket) {
+        session.binaryType = "arraybuffer";
         session.accept();
         this.sessions.add(session);
 
         session.addEventListener("message", (event) => {
-            if (!(event.data instanceof ArrayBuffer)) {
-                return;
+            const data = toUint8Array(event.data);
+            if (data) {
+                this.handleBinaryMessage(session, data);
+            } else if (event.data instanceof Blob) {
+                void event.data.arrayBuffer().then((buf) => {
+                    this.handleBinaryMessage(session, new Uint8Array(buf));
+                });
             }
-
-            const data = new Uint8Array(event.data);
-            if (data.byteLength < USER_ID_LENGTH + STREAM_TYPE_LENGTH) {
-                return;
-            }
-
-            const userIdBytes = data.slice(0, USER_ID_LENGTH);
-            const streamType = data[USER_ID_LENGTH];
-            const buffer = data.slice(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
-
-            const userId = textDecoder.decode(userIdBytes);
-
-            if (streamType === STREAM_TYPES.AUDIO_CAPABILITIES) {
-                const parsedCaps = parseAudioCapabilities(buffer);
-                if (parsedCaps) {
-                    this.audioCapabilities.set(session, parsedCaps);
-                    // If the user has already joined (e.g. runtime codec fallback), renegotiate immediately
-                    if (this.users.has(session)) {
-                        this.renegotiateAudioConfig("capabilities-updated", session);
-                    }
-                }
-                return;
-            }
-
-            if (streamType === STREAM_TYPES.JOIN_REQUEST) {
-                const username = textDecoder.decode(buffer);
-                this.users.set(session, { userID: userId, username });
-
-                // Modern clients send AUDIO_CAPABILITIES before JOIN_REQUEST over the ordered WebSocket.
-                // Absence of capabilities indicates a legacy PCM-only client.
-                if (!this.audioCapabilities.has(session)) {
-                    this.audioCapabilities.set(session, LEGACY_CAPABILITIES);
-                }
-
-                console.log("User joined", userId, username);
-
-                if (this.activeScreenShareUserId) {
-                    const senderIdBytes = textEncoder.encode(this.activeScreenShareUserId);
-
-                    if (this.activeScreenShareMimeType) {
-                        const mimeBytes = textEncoder.encode(this.activeScreenShareMimeType);
-                        const startMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + mimeBytes.length);
-                        startMsg.set(senderIdBytes);
-                        startMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_START;
-                        startMsg.set(mimeBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
-                        this.safeSend(session, startMsg);
-                    }
-
-                    if (this.screenShareInitSegment) {
-                        const initMsg = new Uint8Array(
-                            USER_ID_LENGTH + STREAM_TYPE_LENGTH + this.screenShareInitSegment.length
-                        );
-                        initMsg.set(senderIdBytes);
-                        initMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE;
-                        initMsg.set(this.screenShareInitSegment, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
-
-                        console.log("Sending cached screen share init segment to new user");
-                        this.safeSend(session, initMsg);
-                    }
-                }
-
-                this.renegotiateAudioConfig("peer-joined", session);
-                this.broadcastUserList();
-                return;
-            } else if (streamType === STREAM_TYPES.SCREEN_SHARE) {
-                if (this.activeScreenShareUserId !== userId) {
-                    console.log("New screen share started by", userId);
-                    this.activeScreenShareUserId = userId;
-                    this.screenShareInitSegment = buffer;
-                } else if (this.activeScreenShareUserId === userId && !this.screenShareInitSegment) {
-                    this.screenShareInitSegment = buffer;
-                }
-            } else if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
-                const mimeType = textDecoder.decode(buffer);
-                console.log("Screen share started by", userId, "with mime", mimeType);
-                this.activeScreenShareUserId = userId;
-                this.activeScreenShareMimeType = mimeType;
-                this.screenShareInitSegment = null;
-            } else if (streamType === STREAM_TYPES.SCREEN_SHARE_STOP) {
-                if (this.activeScreenShareUserId === userId) {
-                    console.log("Screen share stopped by", userId);
-                    this.activeScreenShareUserId = null;
-                    this.activeScreenShareMimeType = null;
-                    this.screenShareInitSegment = null;
-                }
-            }
-
-            this.sessions.forEach((ws) => {
-                if (ws !== session) {
-                    this.safeSend(ws, event.data);
-                }
-            });
         });
 
         session.addEventListener("close", () => {
@@ -205,6 +129,99 @@ export class MeetingRoom extends DurableObject {
 
             this.renegotiateAudioConfig("peer-left");
             this.broadcastUserList();
+        });
+    }
+
+    private handleBinaryMessage(session: WebSocket, data: Uint8Array): void {
+        if (data.byteLength < USER_ID_LENGTH + STREAM_TYPE_LENGTH) {
+            return;
+        }
+
+        const userIdBytes = data.slice(0, USER_ID_LENGTH);
+        const streamType = data[USER_ID_LENGTH];
+        const buffer = data.slice(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+        const userId = textDecoder.decode(userIdBytes);
+
+        if (streamType === STREAM_TYPES.AUDIO_CAPABILITIES) {
+            const parsedCaps = parseAudioCapabilities(buffer);
+            if (parsedCaps) {
+                this.audioCapabilities.set(session, parsedCaps);
+                // If the user has already joined (e.g. runtime codec fallback), renegotiate immediately
+                if (this.users.has(session)) {
+                    this.renegotiateAudioConfig("capabilities-updated", session);
+                }
+            }
+            return;
+        }
+
+        if (streamType === STREAM_TYPES.JOIN_REQUEST) {
+            const username = textDecoder.decode(buffer);
+            this.users.set(session, { userID: userId, username });
+
+            // Modern clients send AUDIO_CAPABILITIES before JOIN_REQUEST over the ordered WebSocket.
+            // Absence of capabilities indicates a legacy PCM-only client.
+            if (!this.audioCapabilities.has(session)) {
+                this.audioCapabilities.set(session, LEGACY_CAPABILITIES);
+            }
+
+            console.log("User joined", userId, username);
+
+            if (this.activeScreenShareUserId) {
+                const senderIdBytes = textEncoder.encode(this.activeScreenShareUserId);
+
+                if (this.activeScreenShareMimeType) {
+                    const mimeBytes = textEncoder.encode(this.activeScreenShareMimeType);
+                    const startMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + mimeBytes.length);
+                    startMsg.set(senderIdBytes);
+                    startMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_START;
+                    startMsg.set(mimeBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+                    this.safeSend(session, startMsg);
+                }
+
+                if (this.screenShareInitSegment) {
+                    const initMsg = new Uint8Array(
+                        USER_ID_LENGTH + STREAM_TYPE_LENGTH + this.screenShareInitSegment.length
+                    );
+                    initMsg.set(senderIdBytes);
+                    initMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE;
+                    initMsg.set(this.screenShareInitSegment, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+                    console.log("Sending cached screen share init segment to new user");
+                    this.safeSend(session, initMsg);
+                }
+            }
+
+            this.renegotiateAudioConfig("peer-joined", session);
+            this.broadcastUserList();
+            return;
+        } else if (streamType === STREAM_TYPES.SCREEN_SHARE) {
+            if (this.activeScreenShareUserId !== userId) {
+                console.log("New screen share started by", userId);
+                this.activeScreenShareUserId = userId;
+                this.screenShareInitSegment = buffer;
+            } else if (this.activeScreenShareUserId === userId && !this.screenShareInitSegment) {
+                this.screenShareInitSegment = buffer;
+            }
+        } else if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
+            const mimeType = textDecoder.decode(buffer);
+            console.log("Screen share started by", userId, "with mime", mimeType);
+            this.activeScreenShareUserId = userId;
+            this.activeScreenShareMimeType = mimeType;
+            this.screenShareInitSegment = null;
+        } else if (streamType === STREAM_TYPES.SCREEN_SHARE_STOP) {
+            if (this.activeScreenShareUserId === userId) {
+                console.log("Screen share stopped by", userId);
+                this.activeScreenShareUserId = null;
+                this.activeScreenShareMimeType = null;
+                this.screenShareInitSegment = null;
+            }
+        }
+
+        this.sessions.forEach((ws) => {
+            if (ws !== session) {
+                this.safeSend(ws, data);
+            }
         });
     }
 
