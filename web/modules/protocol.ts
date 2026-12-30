@@ -1,4 +1,18 @@
-import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH, CHAT_SUBTYPES } from '@/components/constants';
+import {
+    STREAM_TYPE_LENGTH,
+    STREAM_TYPES,
+    USER_ID_LENGTH,
+    CHAT_SUBTYPES,
+} from '@/components/constants';
+import {
+    decodeAudioFramePayload,
+    encodeAudioFramePayload,
+} from '@/modules/audio/framing';
+import {
+    AudioCapabilities,
+    AudioFramePacket,
+    NegotiatedAudioConfig,
+} from '@/modules/audio/types';
 
 export type User = {
     name: string;
@@ -8,6 +22,9 @@ export type User = {
 
 export type ParsedMessage =
     | { type: 'AUDIO'; userId: string; buffer: Uint8Array }
+    | { type: 'AUDIO_FRAME'; userId: string; frame: AudioFramePacket; rawByteLength: number }
+    | { type: 'AUDIO_CAPABILITIES'; userId: string; capabilities: AudioCapabilities }
+    | { type: 'AUDIO_CONFIG'; config: NegotiatedAudioConfig }
     | { type: 'USER_LIST_UPDATE'; users: User[] }
     | { type: 'SCREEN_SHARE'; userId: string; buffer: Uint8Array }
     | { type: 'SCREEN_SHARE_STOP'; userId: string }
@@ -41,12 +58,57 @@ export function createJoinMessage(userId: string, username: string): Uint8Array 
 export function createAudioMessage(userId: string, pcmData: Uint8Array): Uint8Array {
     const userIdBytes = encoder.encode(userId);
 
-    // Packet: [UserId (36)] + [StreamType (1)] + [PCM Data]
+    // Legacy Packet: [UserId (36)] + [StreamType.AUDIO (1)] + [Raw Int16LE PCM]
     const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + pcmData.byteLength);
 
     buffer.set(userIdBytes);
-    buffer.set(new Uint8Array([STREAM_TYPES.AUDIO]), USER_ID_LENGTH);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.AUDIO;
     buffer.set(pcmData, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+    return buffer;
+}
+
+export function createAudioFrameMessage(userId: string, frame: AudioFramePacket): Uint8Array {
+    const userIdBytes = encoder.encode(userId);
+    const framePayload = encodeAudioFramePayload(frame);
+
+    // Packet: [UserId (36)] + [StreamType.AUDIO_FRAME (1)] + [AudioFrameHeader (14)] + [EncodedPayload]
+    const buffer = new Uint8Array(
+        USER_ID_LENGTH + STREAM_TYPE_LENGTH + framePayload.byteLength
+    );
+
+    buffer.set(userIdBytes);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.AUDIO_FRAME;
+    buffer.set(framePayload, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+    return buffer;
+}
+
+export function createAudioCapabilitiesMessage(
+    userId: string,
+    capabilities: AudioCapabilities
+): Uint8Array {
+    const userIdBytes = encoder.encode(userId);
+    const jsonBytes = encoder.encode(JSON.stringify(capabilities));
+
+    // Packet: [UserId (36)] + [StreamType.AUDIO_CAPABILITIES (1)] + [JSON]
+    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + jsonBytes.byteLength);
+
+    buffer.set(userIdBytes);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.AUDIO_CAPABILITIES;
+    buffer.set(jsonBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+    return buffer;
+}
+
+export function createAudioConfigMessage(config: NegotiatedAudioConfig): Uint8Array {
+    const jsonBytes = encoder.encode(JSON.stringify(config));
+
+    // Packet: [SystemId (36 zero bytes)] + [StreamType.AUDIO_CONFIG (1)] + [JSON]
+    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + jsonBytes.byteLength);
+
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.AUDIO_CONFIG;
+    buffer.set(jsonBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
     return buffer;
 }
@@ -58,7 +120,7 @@ export function createScreenShareMessage(userId: string, videoData: Uint8Array):
     const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + videoData.byteLength);
 
     buffer.set(userIdBytes);
-    buffer.set(new Uint8Array([STREAM_TYPES.SCREEN_SHARE]), USER_ID_LENGTH);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE;
     buffer.set(videoData, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
     return buffer;
@@ -71,7 +133,7 @@ export function createScreenShareStopMessage(userId: string): Uint8Array {
     const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
     buffer.set(userIdBytes);
-    buffer.set(new Uint8Array([STREAM_TYPES.SCREEN_SHARE_STOP]), USER_ID_LENGTH);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_STOP;
 
     return buffer;
 }
@@ -84,7 +146,7 @@ export function createScreenShareStartMessage(userId: string, mimeType: string):
     const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + mimeBytes.length);
 
     buffer.set(userIdBytes);
-    buffer.set(new Uint8Array([STREAM_TYPES.SCREEN_SHARE_START]), USER_ID_LENGTH);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_START;
     buffer.set(mimeBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
     return buffer;
@@ -121,7 +183,9 @@ export function createChatImageMessage(userId: string, imageBytes: Uint8Array): 
     const userIdBytes = encoder.encode(userId);
 
     // Packet: [UserId (36)] + [StreamType (1)] + [SubType (1)] + [Timestamp (8)] + [Image Data]
-    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + 1 + 8 + imageBytes.byteLength);
+    const buffer = new Uint8Array(
+        USER_ID_LENGTH + STREAM_TYPE_LENGTH + 1 + 8 + imageBytes.byteLength
+    );
 
     let offset = 0;
     buffer.set(userIdBytes, offset);
@@ -145,6 +209,10 @@ export function createChatImageMessage(userId: string, imageBytes: Uint8Array): 
 
 export function parseMessage(data: ArrayBuffer): ParsedMessage {
     const bytes = new Uint8Array(data);
+    if (bytes.byteLength < USER_ID_LENGTH + STREAM_TYPE_LENGTH) {
+        return { type: 'UNKNOWN', userId: '' };
+    }
+
     const userIdBytes = bytes.slice(0, USER_ID_LENGTH);
     const streamType = bytes[USER_ID_LENGTH];
     const payload = bytes.slice(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
@@ -153,6 +221,41 @@ export function parseMessage(data: ArrayBuffer): ParsedMessage {
 
     if (streamType === STREAM_TYPES.AUDIO) {
         return { type: 'AUDIO', userId, buffer: payload };
+    } else if (streamType === STREAM_TYPES.AUDIO_FRAME) {
+        const frame = decodeAudioFramePayload(payload);
+        if (!frame) {
+            return { type: 'UNKNOWN', userId };
+        }
+        return {
+            type: 'AUDIO_FRAME',
+            userId,
+            frame,
+            rawByteLength: bytes.byteLength,
+        };
+    } else if (streamType === STREAM_TYPES.AUDIO_CAPABILITIES) {
+        try {
+            const capabilities = JSON.parse(decoder.decode(payload)) as AudioCapabilities;
+            if (capabilities && Array.isArray(capabilities.decode)) {
+                return { type: 'AUDIO_CAPABILITIES', userId, capabilities };
+            }
+        } catch {
+            // Invalid JSON
+        }
+        return { type: 'UNKNOWN', userId };
+    } else if (streamType === STREAM_TYPES.AUDIO_CONFIG) {
+        try {
+            const config = JSON.parse(decoder.decode(payload)) as NegotiatedAudioConfig;
+            if (
+                config &&
+                typeof config.codec === 'string' &&
+                Array.isArray(config.commonDecodeCodecs)
+            ) {
+                return { type: 'AUDIO_CONFIG', config };
+            }
+        } catch {
+            // Invalid JSON
+        }
+        return { type: 'UNKNOWN', userId };
     } else if (streamType === STREAM_TYPES.USER_LIST_UPDATE) {
         const users = parseUserList(payload);
         return { type: 'USER_LIST_UPDATE', users };
@@ -164,6 +267,9 @@ export function parseMessage(data: ArrayBuffer): ParsedMessage {
         const mimeType = decoder.decode(payload);
         return { type: 'SCREEN_SHARE_START', userId, mimeType };
     } else if (streamType === STREAM_TYPES.CHAT) {
+        if (payload.byteLength < 9) {
+            return { type: 'UNKNOWN', userId };
+        }
         const subType = payload[0];
         const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const timestamp = view.getFloat64(1, true); // Offset 1 (after subType)
@@ -202,7 +308,7 @@ function parseUserList(buffer: Uint8Array): User[] {
         users.push({
             id,
             name,
-            isSpeaking: false
+            isSpeaking: false,
         });
     }
     return users;

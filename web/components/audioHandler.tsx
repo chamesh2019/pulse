@@ -1,5 +1,6 @@
 'use client';
 import { SidePanelMode } from '@/app/meeting/[mid]/page';
+import { AudioStatsSnapshot } from '@/modules/audio/types';
 import { useState } from 'react';
 
 interface AudioHandlerProps {
@@ -12,6 +13,20 @@ interface AudioHandlerProps {
     sidePanelMode: SidePanelMode;
     onSetSidePanelMode: (mode: SidePanelMode) => void;
     showSidePanelControls: boolean;
+    audioStats?: AudioStatsSnapshot;
+}
+
+function formatCodecLabel(codec: AudioStatsSnapshot['activeCodec'], useLegacyPcm: boolean): string {
+    if (useLegacyPcm) return 'PCM (Legacy)';
+    switch (codec) {
+        case 'opus':
+            return 'Opus (WebCodecs)';
+        case 'adpcm-ima':
+            return 'IMA-ADPCM';
+        case 'pcm-int16':
+        default:
+            return 'PCM Int16';
+    }
 }
 
 export default function AudioHandler({
@@ -24,9 +39,9 @@ export default function AudioHandler({
     sidePanelMode,
     onSetSidePanelMode,
     showSidePanelControls,
+    audioStats,
 }: AudioHandlerProps) {
     const [showSettings, setShowSettings] = useState(false);
-
 
     return (
         <>
@@ -56,12 +71,12 @@ export default function AudioHandler({
                     )}
                 </button>
 
-                {/* Settings Button */}
+                {/* Settings Button & Audio Codec Telemetry Popover */}
                 <div className="relative">
                     <button
                         onClick={() => setShowSettings(!showSettings)}
                         className={`group flex items-center justify-center w-12 h-12 rounded-full transition-all duration-300 ${showSettings ? 'bg-neutral-700 text-white' : 'bg-neutral-800 text-neutral-400 hover:bg-neutral-700'}`}
-                        title="Settings"
+                        title="Audio Settings & Telemetry"
                     >
                         <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <circle cx="12" cy="12" r="3"></circle>
@@ -69,12 +84,66 @@ export default function AudioHandler({
                         </svg>
                     </button>
 
+                    {showSettings && audioStats && (
+                        <div className="absolute bottom-16 left-1/2 -translate-x-1/2 w-72 bg-neutral-900/95 backdrop-blur-xl border border-white/10 rounded-2xl p-4 shadow-2xl text-xs">
+                            <div className="flex items-center justify-between mb-3 pb-2 border-b border-white/10">
+                                <span className="font-semibold text-white">Audio Stream</span>
+                                <span
+                                    className={`px-2 py-0.5 rounded-full font-mono text-[10px] ${
+                                        audioStats.activeCodec === 'opus'
+                                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                                            : audioStats.activeCodec === 'adpcm-ima'
+                                              ? 'bg-blue-500/20 text-blue-400 border border-blue-500/30'
+                                              : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                                    }`}
+                                >
+                                    {formatCodecLabel(audioStats.activeCodec, audioStats.useLegacyPcm)}
+                                </span>
+                            </div>
 
+                            <div className="space-y-2 text-neutral-300 font-mono">
+                                <div className="flex justify-between">
+                                    <span className="text-neutral-400">Format</span>
+                                    <span>
+                                        {(audioStats.sampleRate / 1000).toFixed(1)} kHz • {audioStats.frameDurationMs} ms
+                                    </span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-neutral-400">Bandwidth (TX / RX)</span>
+                                    <span>
+                                        {audioStats.txKbps} / {audioStats.rxKbps} kbps
+                                    </span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-neutral-400">Est. Savings vs PCM</span>
+                                    <span className="text-emerald-400">
+                                        {audioStats.estimatedSavingsPct}%
+                                    </span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-neutral-400">Loss / Concealed</span>
+                                    <span>
+                                        {audioStats.lostFrames} / {audioStats.concealedFrames}
+                                    </span>
+                                </div>
+                                <div className="flex justify-between">
+                                    <span className="text-neutral-400">Drops (Congestion / OOO)</span>
+                                    <span>
+                                        {audioStats.droppedBackpressureFrames} / {audioStats.droppedOutOfOrderFrames}
+                                    </span>
+                                </div>
+                                <div className="flex justify-between text-[10px] pt-1 border-t border-white/5 text-neutral-500">
+                                    <span>Negotiation</span>
+                                    <span className="truncate max-w-[140px]">{audioStats.negotiatedReason}</span>
+                                </div>
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* Leave Meeting Button */}
                 <button
-                    onClick={() => window.location.href = '/'}
+                    onClick={() => (window.location.href = '/')}
                     className="group flex items-center justify-center w-12 h-12 rounded-full transition-all duration-300 bg-red-800 hover:bg-red-500 text-white"
                     title="Leave Meeting"
                 >
