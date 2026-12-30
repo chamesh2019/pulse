@@ -81,15 +81,21 @@ export function useMeetingSocket({
     ]);
 
     useEffect(() => {
-        const WS_HOST = process.env.NEXT_PUBLIC_API_URL || 'ws://localhost:8787';
-        let wsBase = WS_HOST;
-        if (wsBase.startsWith('http')) {
-            wsBase = wsBase.replace('http', 'ws');
+        const configuredHost = process.env.NEXT_PUBLIC_API_URL?.trim();
+        let wsBase: string;
+        if (configuredHost) {
+            wsBase = configuredHost.replace(/^http/, 'ws').replace(/\/+$/, '');
+            if (!wsBase.endsWith('/ws')) {
+                wsBase = `${wsBase}/ws`;
+            }
+        } else {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            wsBase = `${protocol}//${window.location.host}/ws`;
         }
 
-        let wsUrl = `${wsBase}/room/${roomId}`;
+        let wsUrl = `${wsBase}/room/${encodeURIComponent(roomId)}`;
         if (hostKey) {
-            wsUrl += `?key=${hostKey}`;
+            wsUrl += `?key=${encodeURIComponent(hostKey)}`;
         }
 
         console.log('Connecting to:', wsUrl);

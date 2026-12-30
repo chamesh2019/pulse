@@ -1,0 +1,49 @@
+{
+  "name": "pulse",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "vite dev --port 3001",
+    "build": "cf build",
+    "preview": "vite preview",
+    "deploy": "cf deploy",
+    "types": "cf workers types",
+    "lint": "eslint",
+    "test": "vitest run && vitest run --config vitest.worker.config.mts",
+    "test:web": "vitest run",
+    "test:worker": "vitest run --config vitest.worker.config.mts",
+    "dev:next": "next dev",
+    "build:next": "next build"
+  },
+  "dependencies": {
+    "@vinext/cloudflare": "^1.5.1",
+    "jmuxer": "^2.1.0",
+    "next": "16.1.2",
+    "pcm-player": "^0.0.18",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-server-dom-webpack": "^19.3.1",
+    "recordrtc": "^5.6.2",
+    "uuid": "^13.0.0",
+    "vinext": "^1.4.9"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@types/recordrtc": "^5.6.15",
+    "@vitejs/plugin-react": "^6.4.0",
+    "@vitejs/plugin-rsc": "^0.5.41",
+    "cf": "^1.4.0",
+    "eslint": "^9",
+    "eslint-config-next": "16.1.2",
+    "tailwindcss": "^4",
+    "typescript": "^5",
+    "vite": "^8.4.6",
+    "vitest": "^4.1.12"
+  },
+  "type": "module"
+}

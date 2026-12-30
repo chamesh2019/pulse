@@ -1,4 +1,4 @@
-import { SELF } from "cloudflare:test";
+import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { AudioCapabilities, NegotiatedAudioConfig } from "../audioNegotiation";
 import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "../constants";
@@ -43,10 +43,26 @@ class TestSocketClient {
 
     constructor(ws: WebSocket) {
         this.ws = ws;
+        ws.binaryType = "arraybuffer";
         ws.accept();
         ws.addEventListener("message", (event) => {
-            if (!(event.data instanceof ArrayBuffer)) return;
-            const bytes = new Uint8Array(event.data);
+            let bytes: Uint8Array;
+            if (event.data instanceof Uint8Array) {
+                bytes = event.data;
+            } else if (ArrayBuffer.isView(event.data)) {
+                bytes = new Uint8Array(
+                    event.data.buffer,
+                    event.data.byteOffset,
+                    event.data.byteLength
+                );
+            } else if (
+                event.data instanceof ArrayBuffer ||
+                Object.prototype.toString.call(event.data) === "[object ArrayBuffer]"
+            ) {
+                bytes = new Uint8Array(event.data as ArrayBuffer);
+            } else {
+                return;
+            }
             const decoded: DecodedSocketEvent = {
                 userId: decoder.decode(bytes.slice(0, USER_ID_LENGTH)),
                 streamType: bytes[USER_ID_LENGTH],
@@ -106,9 +122,9 @@ class TestSocketClient {
 
 async function connectRoom(roomName: string, key?: string): Promise<TestSocketClient> {
     const url = key
-        ? `https://example.com/room/${roomName}?key=${key}`
-        : `https://example.com/room/${roomName}`;
-    const res = await SELF.fetch(url, {
+        ? `https://example.com/ws/room/${roomName}?key=${key}`
+        : `https://example.com/ws/room/${roomName}`;
+    const res = await exports.default.fetch(url, {
         headers: { Upgrade: "websocket" },
     });
     expect(res.status).toBe(101);
@@ -308,5 +324,27 @@ describe("MeetingRoom Durable Object audio negotiation and relay", () => {
         lateJoiner.close();
         adpcmPeer.close();
         host.close();
+    });
+
+    it("routes only /ws paths to MeetingRoom and rejects guest join on empty rooms with 4004", async () => {
+        const nonWs = await exports.default.fetch("https://example.com/meeting/abc");
+        expect(nonWs.status).toBe(404);
+
+        const room = `room-empty-${crypto.randomUUID()}`;
+        const res = await exports.default.fetch(`https://example.com/ws/room/${room}`, {
+            headers: { Upgrade: "websocket" },
+        });
+        expect(res.status).toBe(101);
+        const ws = res.webSocket!;
+        ws.accept();
+
+        const closeCode = await new Promise<number>((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("Timed out waiting for close")), 2000);
+            ws.addEventListener("close", (event) => {
+                clearTimeout(timer);
+                resolve(event.code);
+            });
+        });
+        expect(closeCode).toBe(4004);
     });
 });
