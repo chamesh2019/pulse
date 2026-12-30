@@ -8,8 +8,9 @@ import dynamic from 'next/dynamic';
 import { v4 as uuidv4 } from 'uuid';
 import { useMeetingSocket } from "@/hooks/useMeetingSocket";
 import { useAudioController } from "@/hooks/useAudioController";
-import { useScreenShare, VideoQuality } from "@/hooks/useScreenShare";
-import { User, createAudioMessage, createScreenShareMessage, createScreenShareStopMessage, createScreenShareStartMessage, createChatTextMessage, createChatImageMessage, ParsedMessage } from "@/modules/protocol";
+import { useScreenShare } from "@/hooks/useScreenShare";
+import { User, createChatTextMessage, createChatImageMessage, ParsedMessage } from "@/modules/protocol";
+import { AudioCapabilities } from "@/modules/audio/types";
 import Chat, { ChatMessage } from "@/components/Chat";
 import { USER_ID_LENGTH, STREAM_TYPE_LENGTH, STREAM_TYPES } from '@/components/constants';
 
@@ -20,7 +21,7 @@ export type SidePanelMode = 'users' | 'chat';
 
 // Helper to get Blob URL for image
 const getImageBlobUrl = (data: Uint8Array) => {
-    const blob = new Blob([data as any], { type: 'image/png' });
+    const blob = new Blob([new Uint8Array(data)], { type: 'image/png' });
     return URL.createObjectURL(blob);
 };
 
@@ -49,24 +50,27 @@ export default function MeetingViewer() {
     const [screenShareMimeType, setScreenShareMimeType] = useState<string>('video/webm; codecs="vp8"'); // Default
     const screenShareInputRef = useRef<((data: Uint8Array) => void) | null>(null);
 
-    // New Video Quality State
-    const [videoQuality, setVideoQuality] = useState<VideoQuality>('balance');
-    const [customBitrate, setCustomBitrate] = useState<number>(3000000);
-
     const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
     const [sidePanelMode, setSidePanelMode] = useState<SidePanelMode>('users');
 
     // --- Refs for sending data via Socket (hook return) ---
-    const sendSocketMessageRef = useRef<((data: Uint8Array) => void) | null>(null);
+    const sendSocketMessageRef = useRef<((data: Uint8Array) => boolean) | null>(null);
+    const sendAudioSocketMessageRef = useRef<((data: Uint8Array) => boolean) | null>(null);
+    const sendAudioCapabilitiesRef = useRef<((caps: AudioCapabilities) => void) | null>(null);
 
     // --- Callbacks for Hooks ---
 
-    // 1. Audio Data
-    const onAudioDataWrapper = useCallback((pcmData: Uint8Array) => {
-        if (sendSocketMessageRef.current) {
-            sendSocketMessageRef.current(createAudioMessage(currentUserId, pcmData));
+    // 1. Audio Data (framed compressed & legacy PCM fallback)
+    const onSendAudioPacket = useCallback((packet: Uint8Array): boolean => {
+        if (sendAudioSocketMessageRef.current) {
+            return sendAudioSocketMessageRef.current(packet);
         }
-    }, [currentUserId]);
+        return false;
+    }, []);
+
+    const onCapabilitiesChanged = useCallback((capabilities: AudioCapabilities) => {
+        sendAudioCapabilitiesRef.current?.(capabilities);
+    }, []);
 
     // 2. Screen Data
     const onScreenDataWrapper = useCallback((data: Uint8Array) => {
@@ -141,29 +145,59 @@ export default function MeetingViewer() {
 
     // --- Hooks ---
 
-    const { feedAudio, isMuted, toggleMute } = useAudioController(onAudioDataWrapper);
+    const {
+        isMuted,
+        toggleMute,
+        getCapabilities,
+        applyRoomAudioConfig,
+        feedAudioFrame,
+        feedLegacyAudio,
+        pruneAudioPeers,
+        audioStats,
+    } = useAudioController({
+        userId: currentUserId,
+        onSendAudioFrame: onSendAudioPacket,
+        onSendLegacyAudio: onSendAudioPacket,
+        onCapabilitiesChanged,
+    });
+
+    const handleUserListUpdateWithAudioCleanup = useCallback((users: User[]) => {
+        handleUserListUpdate(users);
+        pruneAudioPeers(new Set(users.map((u) => u.id)));
+    }, [handleUserListUpdate, pruneAudioPeers]);
 
     const { isSharing, startScreenShare, stopScreenShare } = useScreenShare({
         userId: currentUserId,
         onData: onScreenDataWrapper,
     });
 
-    const { sendMessage, isConnected, connectionError } = useMeetingSocket({
+    const {
+        sendMessage,
+        sendAudioMessage,
+        sendAudioCapabilities,
+        isConnected,
+        connectionError,
+    } = useMeetingSocket({
         roomId: mid as string,
         userId: currentUserId,
         username,
         hostKey: hostKey,
-        onUserListUpdate: handleUserListUpdate,
-        onAudioData: (_senderId, buffer) => feedAudio(buffer.buffer as ArrayBuffer),
+        getAudioCapabilities: getCapabilities,
+        onUserListUpdate: handleUserListUpdateWithAudioCleanup,
+        onAudioData: feedLegacyAudio,
+        onAudioFrame: feedAudioFrame,
+        onAudioConfig: applyRoomAudioConfig,
         onScreenData: handleScreenDataIncoming,
         onScreenShareStart: handleScreenShareStartIncoming,
         onChatData: handleChatDataIncoming
     });
 
-    // Update ref
+    // Update refs
     useEffect(() => {
         sendSocketMessageRef.current = sendMessage;
-    }, [sendMessage]);
+        sendAudioSocketMessageRef.current = sendAudioMessage;
+        sendAudioCapabilitiesRef.current = sendAudioCapabilities;
+    }, [sendMessage, sendAudioMessage, sendAudioCapabilities]);
 
     // Clock
     useEffect(() => {
@@ -420,6 +454,7 @@ export default function MeetingViewer() {
                 sidePanelMode={sidePanelMode}
                 onSetSidePanelMode={setSidePanelMode}
                 showSidePanelControls={!!sharingUserId}
+                audioStats={audioStats}
             />
         </main>
     );

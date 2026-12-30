@@ -6,8 +6,12 @@ export const STREAM_TYPES = {
     SCREEN_SHARE: 5,
     SCREEN_SHARE_STOP: 6,
     SCREEN_SHARE_START: 7,
-    CHAT: 8
-}
+    CHAT: 8,
+    AUDIO_FRAME: 9,
+    AUDIO_CAPABILITIES: 10,
+    AUDIO_CONFIG: 11,
+} as const;
 
 export const USER_ID_LENGTH = 36;
 export const STREAM_TYPE_LENGTH = 1;
+export const AUDIO_PROTOCOL_VERSION = 1;

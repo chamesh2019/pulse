@@ -1,14 +1,29 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+    AudioCapabilities,
+    audioConfigsEqual,
+    defaultAudioConfig,
+    encodeAudioConfigMessage,
+    LEGACY_CAPABILITIES,
+    NegotiatedAudioConfig,
+    negotiateRoomAudioConfig,
+    parseAudioCapabilities,
+} from "./audioNegotiation";
 import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "./constants";
 
 export interface Env {
     MEETING_ROOM: DurableObjectNamespace;
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 export class MeetingRoom extends DurableObject {
 
     sessions: Set<WebSocket> = new Set();
     users: Map<WebSocket, { userID: string, username: string }> = new Map();
+    audioCapabilities: Map<WebSocket, AudioCapabilities> = new Map();
+    currentAudioConfig: NegotiatedAudioConfig = defaultAudioConfig("initial");
 
     constructor(ctx: DurableObjectState, env: Env) {
         super(ctx, env);
@@ -36,27 +51,17 @@ export class MeetingRoom extends DurableObject {
 
         // Room Existence / Creation Logic
         if (this.sessions.size === 0) {
-            // Room is empty.
             if (key) {
-                // Key provided -> Create Room (Host)
                 this.hostKey = key;
                 console.log("Room created by host with key");
             } else {
-                // No key -> Reject (Room doesn't exist)
                 console.log("Rejecting guest join for empty room");
-                // We can accept the WebSocket but immediately close it with a specific code.
-                // Or we can return 404/403 HTTP response (but WebSocket clients might not handle non-101 well).
-                // Best practice for strict WebSocket is accept then close.
                 const { 0: client, 1: server } = new WebSocketPair();
                 server.accept();
                 server.close(4004, "Room not found");
                 return new Response(null, { status: 101, webSocket: client });
             }
         }
-
-        // If room exists (isActive), we allow connection. 
-        // We *could* validate key again if provided, to mark them as "Host" in the user list,
-        // but for now the requirement is just existence check.
 
         const { 0: client, 1: server } = new WebSocketPair();
 
@@ -77,48 +82,73 @@ export class MeetingRoom extends DurableObject {
         this.sessions.add(session);
 
         session.addEventListener("message", (event) => {
-            const data = new Uint8Array(event.data as ArrayBuffer);
+            if (!(event.data instanceof ArrayBuffer)) {
+                return;
+            }
+
+            const data = new Uint8Array(event.data);
+            if (data.byteLength < USER_ID_LENGTH + STREAM_TYPE_LENGTH) {
+                return;
+            }
 
             const userIdBytes = data.slice(0, USER_ID_LENGTH);
             const streamType = data[USER_ID_LENGTH];
             const buffer = data.slice(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
-            const decoder = new TextDecoder();
-            const userId = decoder.decode(userIdBytes);
+            const userId = textDecoder.decode(userIdBytes);
 
-            // console.log("Received message from", userId, "type", streamType);
+            if (streamType === STREAM_TYPES.AUDIO_CAPABILITIES) {
+                const parsedCaps = parseAudioCapabilities(buffer);
+                if (parsedCaps) {
+                    this.audioCapabilities.set(session, parsedCaps);
+                    // If the user has already joined (e.g. runtime codec fallback), renegotiate immediately
+                    if (this.users.has(session)) {
+                        this.renegotiateAudioConfig("capabilities-updated", session);
+                    }
+                }
+                return;
+            }
 
             if (streamType === STREAM_TYPES.JOIN_REQUEST) {
-                const username = decoder.decode(buffer);
+                const username = textDecoder.decode(buffer);
                 this.users.set(session, { userID: userId, username });
+
+                // Modern clients send AUDIO_CAPABILITIES before JOIN_REQUEST over the ordered WebSocket.
+                // Absence of capabilities indicates a legacy PCM-only client.
+                if (!this.audioCapabilities.has(session)) {
+                    this.audioCapabilities.set(session, LEGACY_CAPABILITIES);
+                }
 
                 console.log("User joined", userId, username);
 
                 if (this.activeScreenShareUserId) {
-                    const encoder = new TextEncoder();
-                    const senderIdBytes = encoder.encode(this.activeScreenShareUserId);
+                    const senderIdBytes = textEncoder.encode(this.activeScreenShareUserId);
 
                     if (this.activeScreenShareMimeType) {
-                        const mimeBytes = encoder.encode(this.activeScreenShareMimeType!);
+                        const mimeBytes = textEncoder.encode(this.activeScreenShareMimeType);
                         const startMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + mimeBytes.length);
                         startMsg.set(senderIdBytes);
                         startMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_START;
                         startMsg.set(mimeBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
-                        session.send(startMsg);
+                        this.safeSend(session, startMsg);
                     }
 
                     if (this.screenShareInitSegment) {
-                        const initMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + this.screenShareInitSegment.length);
+                        const initMsg = new Uint8Array(
+                            USER_ID_LENGTH + STREAM_TYPE_LENGTH + this.screenShareInitSegment.length
+                        );
                         initMsg.set(senderIdBytes);
-                        initMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE; // Ensure correct type
+                        initMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE;
                         initMsg.set(this.screenShareInitSegment, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
                         console.log("Sending cached screen share init segment to new user");
-                        session.send(initMsg);
+                        this.safeSend(session, initMsg);
                     }
                 }
 
+                this.renegotiateAudioConfig("peer-joined", session);
                 this.broadcastUserList();
+                return;
             } else if (streamType === STREAM_TYPES.SCREEN_SHARE) {
                 if (this.activeScreenShareUserId !== userId) {
                     console.log("New screen share started by", userId);
@@ -128,12 +158,11 @@ export class MeetingRoom extends DurableObject {
                     this.screenShareInitSegment = buffer;
                 }
             } else if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
-                const mimeType = decoder.decode(buffer);
+                const mimeType = textDecoder.decode(buffer);
                 console.log("Screen share started by", userId, "with mime", mimeType);
                 this.activeScreenShareUserId = userId;
                 this.activeScreenShareMimeType = mimeType;
                 this.screenShareInitSegment = null;
-
             } else if (streamType === STREAM_TYPES.SCREEN_SHARE_STOP) {
                 if (this.activeScreenShareUserId === userId) {
                     console.log("Screen share stopped by", userId);
@@ -145,7 +174,7 @@ export class MeetingRoom extends DurableObject {
 
             this.sessions.forEach((ws) => {
                 if (ws !== session) {
-                    ws.send(event.data);
+                    this.safeSend(ws, event.data);
                 }
             });
         });
@@ -155,40 +184,82 @@ export class MeetingRoom extends DurableObject {
             if (user && user.userID === this.activeScreenShareUserId) {
                 console.log("Active sharer disconnected:", user.userID);
                 this.activeScreenShareUserId = null;
+                this.activeScreenShareMimeType = null;
                 this.screenShareInitSegment = null;
 
-                const encoder = new TextEncoder();
-                const userIdBytes = encoder.encode(user.userID);
+                const userIdBytes = textEncoder.encode(user.userID);
                 const stopMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
                 stopMsg.set(userIdBytes);
                 stopMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_STOP;
 
-                this.sessions.forEach(ws => {
-                    if (ws !== session && ws.readyState === WebSocket.OPEN) {
-                        ws.send(stopMsg);
+                this.sessions.forEach((ws) => {
+                    if (ws !== session) {
+                        this.safeSend(ws, stopMsg);
                     }
                 });
             }
 
             this.sessions.delete(session);
             this.users.delete(session);
+            this.audioCapabilities.delete(session);
+
+            this.renegotiateAudioConfig("peer-left");
             this.broadcastUserList();
         });
     }
 
+    private safeSend(ws: WebSocket, data: ArrayBuffer | Uint8Array): void {
+        if (ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(data);
+            } catch (err) {
+                console.error("Failed to send WebSocket message:", err);
+            }
+        }
+    }
+
+    private renegotiateAudioConfig(reason: string, notifySession?: WebSocket): void {
+        const activeCaps: AudioCapabilities[] = [];
+        for (const ws of this.users.keys()) {
+            const caps = this.audioCapabilities.get(ws);
+            if (caps) {
+                activeCaps.push(caps);
+            }
+        }
+
+        const nextConfig = negotiateRoomAudioConfig(activeCaps, reason);
+        const changed = !audioConfigsEqual(this.currentAudioConfig, nextConfig);
+        this.currentAudioConfig = nextConfig;
+
+        const configMsg = encodeAudioConfigMessage(nextConfig);
+
+        if (changed) {
+            this.sessions.forEach((ws) => {
+                const caps = this.audioCapabilities.get(ws);
+                if (!caps?.legacy) {
+                    this.safeSend(ws, configMsg);
+                }
+            });
+        } else if (notifySession) {
+            const caps = this.audioCapabilities.get(notifySession);
+            if (!caps?.legacy) {
+                this.safeSend(notifySession, configMsg);
+            }
+        }
+    }
+
     broadcastUserList() {
         const users = Array.from(this.users.values());
-        const encoder = new TextEncoder();
 
         console.log("Broadcasting user list to", this.users.size, "users");
 
         let totalSize = USER_ID_LENGTH + STREAM_TYPE_LENGTH + 1;
-        let userBuffers: { id: Uint8Array, nameBytes: Uint8Array }[] = [];
+        const userBuffers: { id: Uint8Array, nameBytes: Uint8Array }[] = [];
 
         for (const u of users) {
             userBuffers.push({
-                id: encoder.encode(u.userID),
-                nameBytes: encoder.encode(u.username)
+                id: textEncoder.encode(u.userID),
+                nameBytes: textEncoder.encode(u.username)
             });
         }
 
@@ -210,23 +281,19 @@ export class MeetingRoom extends DurableObject {
         response[offset] = users.length;
         offset += 1;
 
-        for (const u of users) {
-            let idBytes: Uint8Array = encoder.encode(u.userID);
-
-            response.set(idBytes, offset);
+        for (const u of userBuffers) {
+            response.set(u.id, offset);
             offset += USER_ID_LENGTH;
 
-            const nameBytes = encoder.encode(u.username);
-            response[offset] = nameBytes.length;
+            response[offset] = u.nameBytes.length;
             offset += 1;
 
-            response.set(nameBytes, offset);
-            offset += nameBytes.length;
+            response.set(u.nameBytes, offset);
+            offset += u.nameBytes.length;
         }
 
-        this.sessions.forEach(ws => {
-            ws.send(response);
+        this.sessions.forEach((ws) => {
+            this.safeSend(ws, response);
         });
     }
 }
-
