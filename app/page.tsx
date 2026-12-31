@@ -72,40 +72,51 @@ export default function Home() {
 
   const handleJoin = (e: FormEvent) => {
     e.preventDefault();
-    if (!joinMeetingId.trim() || !joinUsername.trim()) return;
+    const cleanedId = joinMeetingId.trim();
+    const cleanedName = joinUsername.trim();
+    if (!cleanedId || !cleanedName) return;
 
-    // Save username
-    localStorage.setItem('username', joinUsername);
+    // Save username & mark direct handoff from landing page so user skips redundant lobby prompt
+    localStorage.setItem('username', cleanedName);
+    try {
+      sessionStorage.setItem(`pulse:enteredFromHome:${cleanedId}`, '1');
+    } catch {
+      // Ignore storage errors
+    }
 
-    console.log("Joining", joinMeetingId, "with password", joinPassword);
-    router.push(`/meeting/${joinMeetingId}`);
+    router.push(`/meeting/${encodeURIComponent(cleanedId)}`);
   };
 
   const handleHost = (e: FormEvent) => {
     e.preventDefault();
-    if (!hostUsername.trim()) return;
+    const cleanedName = hostUsername.trim();
+    if (!cleanedName || !generatedId) return;
 
-    localStorage.setItem('username', hostUsername);
-    console.log("Hosting", generatedId);
+    localStorage.setItem('username', cleanedName);
+    try {
+      sessionStorage.setItem(`pulse:enteredFromHome:${generatedId}`, '1');
+    } catch {
+      // Ignore storage errors
+    }
     // Navigate with Key
-    router.push(`/meeting/${generatedId}?key=${generatedKey}`);
+    router.push(`/meeting/${encodeURIComponent(generatedId)}?key=${encodeURIComponent(generatedKey)}`);
   };
 
   return (
-    <main className="h-screen w-full bg-black text-white overflow-hidden relative flex items-center justify-center selection:bg-blue-500/30">
+    <main className="min-h-screen w-full bg-black text-white overflow-x-hidden relative flex items-center justify-center p-4 sm:p-6 selection:bg-blue-500/30">
 
       {/* --- Ambient Background --- */}
-      <div className="absolute inset-0 pointer-events-none">
+      <div className="fixed inset-0 pointer-events-none overflow-hidden">
         <div className="absolute top-[-20%] left-[-10%] w-[70vw] h-[70vw] bg-blue-900/20 rounded-full blur-[120px] animate-pulse duration-10000" />
         <div className="absolute bottom-[-20%] right-[-10%] w-[60vw] h-[60vw] bg-purple-900/20 rounded-full blur-[120px] animate-pulse duration-7000" />
         <div className="absolute top-[40%] left-[50%] -translate-x-1/2 -translate-y-1/2 w-[40vw] h-[40vw] bg-emerald-900/10 rounded-full blur-[100px]" />
       </div>
 
       {/* --- Grid Pattern Overlay --- */}
-      <div className="absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.03)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.03)_1px,transparent_1px)] bg-[size:50px_50px] [mask-image:radial-gradient(ellipse_at_center,black_40%,transparent_70%)] pointer-events-none" />
+      <div className="fixed inset-0 bg-[linear-gradient(rgba(255,255,255,0.03)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.03)_1px,transparent_1px)] bg-[size:50px_50px] [mask-image:radial-gradient(ellipse_at_center,black_40%,transparent_70%)] pointer-events-none" />
 
       {/* --- Content Card --- */}
-      <div className="relative z-10 w-full max-w-5xl h-[600px] flex rounded-3xl overflow-hidden border border-white/10 bg-neutral-900/40 backdrop-blur-xl shadow-2xl">
+      <div className="relative z-10 w-full max-w-5xl min-h-[540px] lg:h-[600px] flex flex-col lg:flex-row rounded-3xl overflow-hidden border border-white/10 bg-neutral-900/40 backdrop-blur-xl shadow-2xl">
 
         {/* Left Side: Brand & Visuals */}
         <div className="hidden lg:flex flex-col justify-between w-5/12 p-12 bg-gradient-to-br from-blue-900/40 to-purple-900/40 border-r border-white/5 relative overflow-hidden group">
@@ -145,9 +156,17 @@ export default function Home() {
         </div>
 
         {/* Right Side: Interaction Forms */}
-        <div className="flex-1 flex flex-col p-8 lg:p-12 relative bg-neutral-900/20">
+        <div className="flex-1 flex flex-col p-6 sm:p-8 lg:p-12 relative bg-neutral-900/20">
+          {/* Mobile Brand Header */}
+          <div className="flex lg:hidden items-center gap-2.5 mb-6">
+            <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center shadow-lg shadow-blue-600/20">
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"></path><path d="M2 17l10 5 10-5"></path><path d="M2 12l10 5 10-5"></path></svg>
+            </div>
+            <span className="text-xl font-bold tracking-tight">Pulse</span>
+          </div>
+
           {/* Tab Switcher */}
-          <div className="flex items-center gap-1 p-1 bg-white/5 rounded-xl self-start mb-8">
+          <div className="flex items-center gap-1 p-1 bg-white/5 rounded-xl self-start mb-6 sm:mb-8">
             <button
               onClick={() => setActiveTab('join')}
               className={`px-6 py-2.5 rounded-lg text-sm font-medium transition-all duration-200 ${activeTab === 'join' ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/20' : 'text-neutral-400 hover:text-white hover:bg-white/5'}`}

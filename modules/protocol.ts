@@ -133,6 +133,19 @@ export function detectImageMimeType(data: Uint8Array): string {
     return 'image/png';
 }
 
+export const BASE_RECONNECT_DELAY_MS = 1000;
+export const MAX_RECONNECT_DELAY_MS = 15000;
+
+/**
+ * Computes exponential-backoff reconnect delay with +-15% jitter.
+ */
+export function computeReconnectDelayMs(attempt: number, randomValue = Math.random()): number {
+    const exp = BASE_RECONNECT_DELAY_MS * Math.pow(2, Math.max(0, attempt));
+    const capped = Math.min(MAX_RECONNECT_DELAY_MS, exp);
+    const jitter = 0.85 + Math.max(0, Math.min(1, randomValue)) * 0.3;
+    return Math.round(capped * jitter);
+}
+
 export function createJoinMessage(userId: string, username: string): Uint8Array {
     const userIdBytes = encoder.encode(userId);
     const usernameBytes = encoder.encode(truncateUtf8(username, MAX_USERNAME_BYTES));
