@@ -3,7 +3,12 @@ import { evictDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { AudioCapabilities, NegotiatedAudioConfig } from "../audioNegotiation";
-import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "../constants";
+import {
+    MAX_USERNAME_BYTES,
+    STREAM_TYPE_LENGTH,
+    STREAM_TYPES,
+    USER_ID_LENGTH,
+} from "../constants";
 import { NegotiatedVideoConfig, VideoCapabilities } from "../videoNegotiation";
 
 const encoder = new TextEncoder();
@@ -564,6 +569,45 @@ describe("MeetingRoom Durable Object audio negotiation and relay", () => {
         lateJoiner.close();
         hostVideoWs.close();
         guestVideoWs.close();
+        guest.close();
+        host.close();
+    });
+
+    it("caps oversized multi-byte UTF-8 usernames without corrupting USER_LIST_UPDATE framing", async () => {
+        const room = `room-long-name-${crypto.randomUUID()}`;
+        const host = await connectRoom(room, "host-key");
+        host.send(makeCapabilitiesPacket(USER_A, OPUS_CAPS));
+        // 400 UTF-8 bytes of 4-byte emoji (would overflow uint8 length without capping)
+        host.send(makeJoinPacket(USER_A, "🚀".repeat(100)));
+
+        await host.waitForStreamType(STREAM_TYPES.USER_LIST_UPDATE);
+
+        const guest = await connectRoom(room);
+        guest.send(makeCapabilitiesPacket(USER_B, OPUS_CAPS));
+        guest.send(makeJoinPacket(USER_B, "Bob"));
+
+        const listEv = await guest.waitForStreamType(STREAM_TYPES.USER_LIST_UPDATE);
+        const buf = listEv.payload;
+        let offset = 0;
+        const count = buf[offset++];
+        expect(count).toBe(2);
+
+        const decodedUsers: Array<{ id: string; name: string; byteLength: number }> = [];
+        for (let i = 0; i < count; i++) {
+            const id = decoder.decode(buf.slice(offset, offset + USER_ID_LENGTH));
+            offset += USER_ID_LENGTH;
+            const len = buf[offset++];
+            const nameBytes = buf.slice(offset, offset + len);
+            offset += len;
+            decodedUsers.push({ id, name: decoder.decode(nameBytes), byteLength: len });
+        }
+
+        expect(offset).toBe(buf.byteLength);
+        expect(decodedUsers[0].id).toBe(USER_A);
+        expect(decodedUsers[0].byteLength).toBeLessThanOrEqual(MAX_USERNAME_BYTES);
+        expect(decodedUsers[0].name).toBe("🚀".repeat(32));
+        expect(decodedUsers[1]).toEqual({ id: USER_B, name: "Bob", byteLength: 3 });
+
         guest.close();
         host.close();
     });

@@ -1,4 +1,5 @@
 import {
+    MAX_USERNAME_BYTES,
     STREAM_TYPE_LENGTH,
     STREAM_TYPES,
     USER_ID_LENGTH,
@@ -49,9 +50,92 @@ export type ParsedMessage =
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/**
+ * Truncates a string so its UTF-8 encoding fits within `maxBytes` without
+ * splitting multi-byte characters or surrogate pairs.
+ */
+export function truncateUtf8(input: string, maxBytes: number): string {
+    if (maxBytes <= 0 || input.length === 0) return '';
+    if (encoder.encode(input).byteLength <= maxBytes) return input;
+
+    let result = '';
+    let usedBytes = 0;
+    for (const ch of input) {
+        const chBytes = encoder.encode(ch).byteLength;
+        if (usedBytes + chBytes > maxBytes) break;
+        result += ch;
+        usedBytes += chBytes;
+    }
+    return result;
+}
+
+/**
+ * Sniffs safe raster image MIME types from magic bytes.
+ * Intentionally excludes SVG to avoid script execution when opened in a new tab.
+ */
+export function detectImageMimeType(data: Uint8Array): string {
+    if (
+        data.byteLength >= 8 &&
+        data[0] === 0x89 &&
+        data[1] === 0x50 &&
+        data[2] === 0x4e &&
+        data[3] === 0x47 &&
+        data[4] === 0x0d &&
+        data[5] === 0x0a &&
+        data[6] === 0x1a &&
+        data[7] === 0x0a
+    ) {
+        return 'image/png';
+    }
+    if (data.byteLength >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) {
+        return 'image/jpeg';
+    }
+    if (
+        data.byteLength >= 6 &&
+        data[0] === 0x47 &&
+        data[1] === 0x49 &&
+        data[2] === 0x46 &&
+        data[3] === 0x38 &&
+        (data[4] === 0x37 || data[4] === 0x39) &&
+        data[5] === 0x61
+    ) {
+        return 'image/gif';
+    }
+    if (
+        data.byteLength >= 12 &&
+        data[0] === 0x52 &&
+        data[1] === 0x49 &&
+        data[2] === 0x46 &&
+        data[3] === 0x46 &&
+        data[8] === 0x57 &&
+        data[9] === 0x45 &&
+        data[10] === 0x42 &&
+        data[11] === 0x50
+    ) {
+        return 'image/webp';
+    }
+    if (
+        data.byteLength >= 12 &&
+        data[4] === 0x66 &&
+        data[5] === 0x74 &&
+        data[6] === 0x79 &&
+        data[7] === 0x70 &&
+        data[8] === 0x61 &&
+        data[9] === 0x76 &&
+        data[10] === 0x69 &&
+        (data[11] === 0x66 || data[11] === 0x73)
+    ) {
+        return 'image/avif';
+    }
+    if (data.byteLength >= 2 && data[0] === 0x42 && data[1] === 0x4d) {
+        return 'image/bmp';
+    }
+    return 'image/png';
+}
+
 export function createJoinMessage(userId: string, username: string): Uint8Array {
     const userIdBytes = encoder.encode(userId);
-    const usernameBytes = encoder.encode(username);
+    const usernameBytes = encoder.encode(truncateUtf8(username, MAX_USERNAME_BYTES));
 
     // Packet: [UserId (36)] + [StreamType (1)] + [Username]
     const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + usernameBytes.length);
@@ -383,6 +467,10 @@ export function parseMessage(data: ArrayBuffer): ParsedMessage {
 }
 
 function parseUserList(buffer: Uint8Array): User[] {
+    if (buffer.byteLength < 1) {
+        return [];
+    }
+
     let offset = 0;
     const userCount = buffer[offset];
     offset += 1;
@@ -390,12 +478,20 @@ function parseUserList(buffer: Uint8Array): User[] {
     const users: User[] = [];
 
     for (let i = 0; i < userCount; i++) {
+        if (offset + USER_ID_LENGTH + 1 > buffer.byteLength) {
+            break;
+        }
+
         const idBytes = buffer.slice(offset, offset + USER_ID_LENGTH);
         offset += USER_ID_LENGTH;
         const id = decoder.decode(idBytes);
 
         const nameLength = buffer[offset];
         offset += 1;
+
+        if (offset + nameLength > buffer.byteLength) {
+            break;
+        }
 
         const nameBytes = buffer.slice(offset, offset + nameLength);
         offset += nameLength;

@@ -9,7 +9,13 @@ import { v4 as uuidv4 } from 'uuid';
 import { useMeetingSocket } from "@/hooks/useMeetingSocket";
 import { useAudioController } from "@/hooks/useAudioController";
 import { useScreenShare } from "@/hooks/useScreenShare";
-import { User, createChatTextMessage, createChatImageMessage, ParsedMessage } from "@/modules/protocol";
+import {
+    User,
+    createChatTextMessage,
+    createChatImageMessage,
+    detectImageMimeType,
+    ParsedMessage,
+} from "@/modules/protocol";
 import { AudioCapabilities } from "@/modules/audio/types";
 import { VideoCapabilities, VideoFramePacket, VideoTransportMode } from "@/modules/video/types";
 import Chat, { ChatMessage } from "@/components/Chat";
@@ -18,12 +24,6 @@ import ScreenSharePlayer from "@/components/ScreenSharePlayer";
 const AudioHandler = dynamic(() => import('@/components/audioHandler'), { ssr: false });
 
 export type SidePanelMode = 'users' | 'chat';
-
-// Helper to get Blob URL for image
-const getImageBlobUrl = (data: Uint8Array) => {
-    const blob = new Blob([new Uint8Array(data)], { type: 'image/png' });
-    return URL.createObjectURL(blob);
-};
 
 export default function MeetingViewer() {
     const { mid } = useParams();
@@ -56,6 +56,25 @@ export default function MeetingViewer() {
 
     const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
     const [sidePanelMode, setSidePanelMode] = useState<SidePanelMode>('users');
+    const createdBlobUrlsRef = useRef<Set<string>>(new Set());
+
+    const createTrackedImageBlobUrl = useCallback((data: Uint8Array) => {
+        const mimeType = detectImageMimeType(data);
+        const blob = new Blob([new Uint8Array(data)], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        createdBlobUrlsRef.current.add(url);
+        return url;
+    }, []);
+
+    useEffect(() => {
+        const urls = createdBlobUrlsRef.current;
+        return () => {
+            for (const url of urls) {
+                URL.revokeObjectURL(url);
+            }
+            urls.clear();
+        };
+    }, []);
 
     // --- Refs for sending data via Socket (hook return) ---
     const sendSocketMessageRef = useRef<((data: Uint8Array) => boolean) | null>(null);
@@ -199,13 +218,13 @@ export default function MeetingViewer() {
                 subType: msg.subType,
                 text: msg.subType === 'TEXT' ? msg.text : undefined,
                 image: msg.subType === 'IMAGE' ? msg.image : undefined,
-                imageUrl: msg.subType === 'IMAGE' ? getImageBlobUrl(msg.image) : undefined,
+                imageUrl: msg.subType === 'IMAGE' ? createTrackedImageBlobUrl(msg.image) : undefined,
                 timestamp: msg.timestamp,
                 isSelf: msg.userId === currentUserId
             };
             return [...prev, newMsg];
         });
-    }, [currentUserId, participants]);
+    }, [createTrackedImageBlobUrl, currentUserId, participants]);
 
     // --- Hooks ---
 
@@ -356,7 +375,7 @@ export default function MeetingViewer() {
                 senderName: 'You',
                 subType: 'IMAGE',
                 image: image,
-                imageUrl: getImageBlobUrl(image),
+                imageUrl: createTrackedImageBlobUrl(image),
                 timestamp: Date.now(),
                 isSelf: true
             };

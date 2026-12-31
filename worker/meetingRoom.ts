@@ -9,7 +9,13 @@ import {
     negotiateRoomAudioConfig,
     parseAudioCapabilities,
 } from "./audioNegotiation";
-import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "./constants";
+import {
+    MAX_USER_LIST_ENTRIES,
+    MAX_USERNAME_BYTES,
+    STREAM_TYPE_LENGTH,
+    STREAM_TYPES,
+    USER_ID_LENGTH,
+} from "./constants";
 import {
     defaultVideoConfig,
     encodeKeyframeRequestMessage,
@@ -24,6 +30,25 @@ import {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+function truncateUtf8(input: string, maxBytes: number): string {
+    if (maxBytes <= 0 || input.length === 0) return "";
+    if (textEncoder.encode(input).byteLength <= maxBytes) return input;
+
+    let result = "";
+    let usedBytes = 0;
+    for (const ch of input) {
+        const chBytes = textEncoder.encode(ch).byteLength;
+        if (usedBytes + chBytes > maxBytes) break;
+        result += ch;
+        usedBytes += chBytes;
+    }
+    return result;
+}
+
+function sanitizeUsername(raw: string): string {
+    return truncateUtf8(raw.trim(), MAX_USERNAME_BYTES) || "Guest";
+}
 
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 500;
 const TAG_PRIMARY = "primary";
@@ -517,7 +542,7 @@ export class MeetingRoom extends DurableObject<unknown> {
         }
 
         if (streamType === STREAM_TYPES.JOIN_REQUEST) {
-            const username = textDecoder.decode(buffer);
+            const username = sanitizeUsername(textDecoder.decode(buffer));
             this.users.set(session, { userID: userId, username });
 
             // Modern clients send AUDIO_CAPABILITIES & VIDEO_CAPABILITIES before JOIN_REQUEST.
@@ -677,7 +702,7 @@ export class MeetingRoom extends DurableObject<unknown> {
     }
 
     broadcastUserList() {
-        const users = Array.from(this.users.values());
+        const users = Array.from(this.users.values()).slice(0, MAX_USER_LIST_ENTRIES);
 
         console.log("Broadcasting user list to", this.users.size, "users");
 
@@ -685,9 +710,10 @@ export class MeetingRoom extends DurableObject<unknown> {
         const userBuffers: { id: Uint8Array; nameBytes: Uint8Array }[] = [];
 
         for (const u of users) {
+            const safeName = truncateUtf8(u.username, MAX_USERNAME_BYTES);
             userBuffers.push({
                 id: textEncoder.encode(u.userID),
-                nameBytes: textEncoder.encode(u.username),
+                nameBytes: textEncoder.encode(safeName),
             });
         }
 

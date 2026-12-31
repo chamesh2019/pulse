@@ -1,9 +1,18 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { v4 as uuidv4 } from 'uuid';
-import Head from 'next/head';
+
+const subscribeToNothing = () => () => {};
+
+function useStoredUsername(): string {
+  return useSyncExternalStore(
+    subscribeToNothing,
+    () => localStorage.getItem('username') ?? '',
+    () => ''
+  );
+}
 
 // Utility to generate secure meeting ID and Host Key
 async function generateMeetingDetails() {
@@ -27,36 +36,38 @@ export default function Home() {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<'join' | 'host'>('join');
 
+  const storedUsername = useStoredUsername();
+
   // Join State
   const [joinMeetingId, setJoinMeetingId] = useState("");
-  const [joinUsername, setJoinUsername] = useState("");
+  const [joinUsernameInput, setJoinUsernameInput] = useState<string | null>(null);
   const [joinPassword, setJoinPassword] = useState("");
 
   // Host State
-  const [hostUsername, setHostUsername] = useState("");
+  const [hostUsernameInput, setHostUsernameInput] = useState<string | null>(null);
   const [generatedId, setGeneratedId] = useState("");
   const [generatedKey, setGeneratedKey] = useState("");
-  const [hostPassword, setHostPassword] = useState(""); // Optional future use
+
+  const joinUsername = joinUsernameInput ?? storedUsername;
+  const hostUsername = hostUsernameInput ?? storedUsername;
 
   // Init
   useEffect(() => {
+    let cancelled = false;
     // Generate an ID immediately just in case they switch to Host
     generateMeetingDetails().then(({ id, key }) => {
+      if (cancelled) return;
       setGeneratedId(id);
       setGeneratedKey(key);
     });
 
-    if (typeof window !== 'undefined') {
-      const storedName = localStorage.getItem('username');
-      if (storedName) {
-        setJoinUsername(storedName);
-        setHostUsername(storedName);
-      }
-
-      if (!localStorage.getItem('userID')) {
-        localStorage.setItem('userID', uuidv4());
-      }
+    if (typeof window !== 'undefined' && !localStorage.getItem('userID')) {
+      localStorage.setItem('userID', uuidv4());
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleJoin = (e: FormEvent) => {
@@ -164,7 +175,7 @@ export default function Home() {
                   <label className="block text-xs font-semibold text-neutral-400 uppercase tracking-wider mb-2 ml-1">Display Name</label>
                   <input
                     value={joinUsername}
-                    onChange={(e) => setJoinUsername(e.target.value)}
+                    onChange={(e) => setJoinUsernameInput(e.target.value)}
                     className="w-full bg-neutral-950/50 border border-white/10 rounded-xl px-4 py-3.5 text-white placeholder-neutral-600 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/50 transition-all"
                     placeholder="Enter your name"
                     required
@@ -214,7 +225,7 @@ export default function Home() {
                   <label className="block text-xs font-semibold text-neutral-400 uppercase tracking-wider mb-2 ml-1">Host Name</label>
                   <input
                     value={hostUsername}
-                    onChange={(e) => setHostUsername(e.target.value)}
+                    onChange={(e) => setHostUsernameInput(e.target.value)}
                     className="w-full bg-neutral-950/50 border border-white/10 rounded-xl px-4 py-3.5 text-white placeholder-neutral-600 focus:outline-none focus:border-purple-500/50 focus:ring-1 focus:ring-purple-500/50 transition-all"
                     placeholder="Enter your name"
                     required
