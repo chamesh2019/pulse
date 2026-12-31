@@ -412,6 +412,11 @@ export class MeetingRoom extends DurableObject<unknown> {
         const streamType = data[USER_ID_LENGTH];
         const buffer = data.slice(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
+        // Drop stray in-flight frames from a superseded sharer so streams never interleave
+        if (this.activeScreenShareUserId && this.activeScreenShareUserId !== senderUserId) {
+            return;
+        }
+
         if (streamType === STREAM_TYPES.VIDEO_FRAME) {
             this.recordActiveSharer(senderUserId, "webcodecs");
             this.relayVideoToPeers(senderUserId, data);
@@ -594,12 +599,18 @@ export class MeetingRoom extends DurableObject<unknown> {
         }
 
         if (streamType === STREAM_TYPES.VIDEO_FRAME) {
+            if (this.activeScreenShareUserId && this.activeScreenShareUserId !== userId) {
+                return;
+            }
             this.recordActiveSharer(userId, "webcodecs");
             this.relayVideoToPeers(userId, data);
             return;
         }
 
         if (streamType === STREAM_TYPES.SCREEN_SHARE) {
+            if (this.activeScreenShareUserId && this.activeScreenShareUserId !== userId) {
+                return;
+            }
             if (this.activeScreenShareUserId !== userId || this.activeScreenShareMode !== "mse") {
                 console.log("New MSE screen share started by", userId);
                 this.recordActiveSharer(userId, "mse");
@@ -614,6 +625,20 @@ export class MeetingRoom extends DurableObject<unknown> {
         if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
             const mimeType = textDecoder.decode(buffer);
             console.log("Screen share started by", userId, "with mime", mimeType);
+
+            // If another peer was actively sharing, notify viewers to reset before switching sharer
+            if (this.activeScreenShareUserId && this.activeScreenShareUserId !== userId) {
+                const prevUserIdBytes = textEncoder.encode(this.activeScreenShareUserId);
+                const stopPrevMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+                stopPrevMsg.set(prevUserIdBytes);
+                stopPrevMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_STOP;
+                this.sessions.forEach((ws) => {
+                    if (ws !== session) {
+                        this.safeSend(ws, stopPrevMsg);
+                    }
+                });
+            }
+
             const mode = mimeType.startsWith("webcodecs:") ? "webcodecs" : "mse";
             this.screenShareInitSegment = null;
             this.recordActiveSharer(userId, mode, mimeType);
@@ -621,6 +646,9 @@ export class MeetingRoom extends DurableObject<unknown> {
             if (this.activeScreenShareUserId === userId) {
                 console.log("Screen share stopped by", userId);
                 this.clearActiveScreenShare();
+            } else {
+                // Ignore stale stop messages from a non-active sharer
+                return;
             }
         }
 

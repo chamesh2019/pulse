@@ -2,7 +2,7 @@ import { AUDIO_FRAME_FLAGS } from '@/components/constants';
 import { WebCodecsEnv } from './capabilities';
 import { AudioCodecDecoder, createAudioDecoder } from './codecs';
 import { sequenceDelta } from './framing';
-import { int16ToFloat32 } from './resampler';
+import { computeRms, int16ToFloat32 } from './resampler';
 import { AudioCodecName, AudioFramePacket, codecIdToName } from './types';
 
 export interface AudioOutputSink {
@@ -14,6 +14,7 @@ export interface AudioOutputSink {
     ): void;
     removePeer(userId: string): void;
     resume?(): Promise<void>;
+    setSinkId?(deviceId: string): Promise<void>;
     close(): void;
 }
 
@@ -31,6 +32,7 @@ export interface PeerAudioReceiverOptions {
     userId: string;
     sink: AudioOutputSink;
     onCodecFailure?: (codec: AudioCodecName, error: Error) => void;
+    onAudioActivity?: (userId: string, rms: number) => void;
     env?: WebCodecsEnv;
 }
 
@@ -68,6 +70,7 @@ export class PeerAudioReceiver {
     private readonly userId: string;
     private readonly sink: AudioOutputSink;
     private readonly onCodecFailure?: (codec: AudioCodecName, error: Error) => void;
+    private readonly onAudioActivity?: (userId: string, rms: number) => void;
     private readonly env?: WebCodecsEnv;
 
     private decoder: AudioCodecDecoder | null = null;
@@ -92,6 +95,7 @@ export class PeerAudioReceiver {
         this.userId = options.userId;
         this.sink = options.sink;
         this.onCodecFailure = options.onCodecFailure;
+        this.onAudioActivity = options.onAudioActivity;
         this.env = options.env;
     }
 
@@ -117,6 +121,7 @@ export class PeerAudioReceiver {
                 onDecoded: (samples, rate, resetCursor) => {
                     this.consecutiveErrors = 0;
                     this.lastDecodedFrame = new Float32Array(samples);
+                    this.onAudioActivity?.(this.userId, computeRms(samples));
                     this.sink.scheduleSamples(this.userId, samples, rate, resetCursor);
                 },
                 onError: (err) => {
@@ -238,6 +243,7 @@ export class PeerAudioReceiver {
         this.rxFrames++;
         this.rxBytes += pcmBytes.byteLength;
         this.lastDecodedFrame = floatSamples;
+        this.onAudioActivity?.(this.userId, computeRms(floatSamples));
         this.sink.scheduleSamples(this.userId, floatSamples, LEGACY_PCM_SAMPLE_RATE, false);
     }
 
@@ -265,15 +271,18 @@ export class AudioPlaybackManager {
     private readonly peers = new Map<string, PeerAudioReceiver>();
     private readonly sink: AudioOutputSink;
     private readonly onCodecFailure?: (codec: AudioCodecName, error: Error) => void;
+    private readonly onPeerAudioActivity?: (userId: string, rms: number) => void;
     private readonly env?: WebCodecsEnv;
 
     constructor(options: {
         sink: AudioOutputSink;
         onCodecFailure?: (codec: AudioCodecName, error: Error) => void;
+        onPeerAudioActivity?: (userId: string, rms: number) => void;
         env?: WebCodecsEnv;
     }) {
         this.sink = options.sink;
         this.onCodecFailure = options.onCodecFailure;
+        this.onPeerAudioActivity = options.onPeerAudioActivity;
         this.env = options.env;
     }
 
@@ -284,6 +293,7 @@ export class AudioPlaybackManager {
                 userId,
                 sink: this.sink,
                 onCodecFailure: this.onCodecFailure,
+                onAudioActivity: this.onPeerAudioActivity,
                 env: this.env,
             });
             this.peers.set(userId, peer);
@@ -347,6 +357,10 @@ export class AudioPlaybackManager {
         await this.sink.resume?.();
     }
 
+    async setSinkId(deviceId: string): Promise<void> {
+        await this.sink.setSinkId?.(deviceId);
+    }
+
     close(): void {
         for (const peer of this.peers.values()) {
             peer.close();
@@ -359,8 +373,13 @@ export class AudioPlaybackManager {
 const TARGET_JITTER_BUFFER_SEC = 0.05; // 50ms target playback buffer
 const MAX_JITTER_BUFFER_SEC = 0.18; // 180ms upper bound before resyncing to live edge
 
+type SinkCapableAudioContext = AudioContext & {
+    setSinkId?: (sinkId: string) => Promise<void>;
+};
+
 export class WebAudioSink implements AudioOutputSink {
     private ctx: AudioContext | null = null;
+    private preferredSinkId = '';
     private readonly nextPlayTimeByPeer = new Map<string, number>();
 
     private ensureContext(): AudioContext | null {
@@ -372,6 +391,12 @@ export class WebAudioSink implements AudioOutputSink {
                     .webkitAudioContext;
             if (!AudioContextCtor) return null;
             this.ctx = new AudioContextCtor({ latencyHint: 'interactive' });
+            if (this.preferredSinkId) {
+                const sinkCtx = this.ctx as SinkCapableAudioContext;
+                if (typeof sinkCtx.setSinkId === 'function') {
+                    sinkCtx.setSinkId(this.preferredSinkId).catch(() => {});
+                }
+            }
         }
         if (this.ctx.state === 'suspended') {
             this.ctx.resume().catch(() => {});
@@ -383,6 +408,18 @@ export class WebAudioSink implements AudioOutputSink {
         const ctx = this.ensureContext();
         if (ctx && ctx.state === 'suspended') {
             await ctx.resume().catch(() => {});
+        }
+    }
+
+    async setSinkId(deviceId: string): Promise<void> {
+        this.preferredSinkId = deviceId;
+        const sinkCtx = this.ctx as SinkCapableAudioContext | null;
+        if (sinkCtx && typeof sinkCtx.setSinkId === 'function') {
+            try {
+                await sinkCtx.setSinkId(deviceId);
+            } catch {
+                // Ignore unsupported or unavailable output devices
+            }
         }
     }
 

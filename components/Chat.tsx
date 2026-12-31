@@ -13,12 +13,19 @@ export type ChatMessage = {
 
 interface ChatProps {
     className?: string;
+    hideHeaderOnMobile?: boolean;
     messages: ChatMessage[];
     onSendMessage: (text: string) => void;
     onSendImage: (image: Uint8Array) => void;
 }
 
-export default function Chat({ className, messages, onSendMessage, onSendImage }: ChatProps) {
+export default function Chat({
+    className,
+    hideHeaderOnMobile = false,
+    messages,
+    onSendMessage,
+    onSendImage,
+}: ChatProps) {
     const [inputValue, setInputValue] = useState("");
     const fileInputRef = useRef<HTMLInputElement>(null);
     const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -60,7 +67,11 @@ export default function Chat({ className, messages, onSendMessage, onSendImage }
     return (
         <div className={`flex flex-col bg-neutral-900 border-l border-white/10 ${className}`}>
             {/* Header */}
-            <div className="p-4 border-b border-white/10 font-semibold text-neutral-200">
+            <div
+                className={`p-4 border-b border-white/10 font-semibold text-neutral-200 ${
+                    hideHeaderOnMobile ? 'hidden md:block' : ''
+                }`}
+            >
                 Chat
             </div>
 

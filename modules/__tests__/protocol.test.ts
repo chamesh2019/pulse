@@ -6,6 +6,7 @@ import {
     USER_ID_LENGTH,
 } from '@/components/constants';
 import {
+    computeReconnectDelayMs,
     createJoinMessage,
     detectImageMimeType,
     parseMessage,
@@ -106,5 +107,19 @@ describe('protocol utilities', () => {
         emptyMsg[USER_ID_LENGTH] = STREAM_TYPES.USER_LIST_UPDATE;
         const parsedEmpty = parseMessage(emptyMsg.buffer);
         expect(parsedEmpty).toEqual({ type: 'USER_LIST_UPDATE', users: [] });
+    });
+
+    it('computes bounded exponential-backoff reconnect delays with jitter', () => {
+        // Midpoint random (0.5) => jitter factor 1.0
+        expect(computeReconnectDelayMs(0, 0.5)).toBe(1000);
+        expect(computeReconnectDelayMs(1, 0.5)).toBe(2000);
+        expect(computeReconnectDelayMs(2, 0.5)).toBe(4000);
+        expect(computeReconnectDelayMs(3, 0.5)).toBe(8000);
+        expect(computeReconnectDelayMs(4, 0.5)).toBe(15000);
+        expect(computeReconnectDelayMs(10, 0.5)).toBe(15000);
+
+        // Bounds check for +-15% jitter
+        expect(computeReconnectDelayMs(0, 0)).toBe(850);
+        expect(computeReconnectDelayMs(0, 1)).toBe(1150);
     });
 });

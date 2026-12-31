@@ -52,6 +52,8 @@ export interface UseScreenShareProps {
     onLocalMseChunk?: (chunk: Uint8Array) => void;
     onRenderFrame?: (frame: VideoFrame) => void;
     onClearCanvas?: () => void;
+    onScreenAudioTrack?: (track: MediaStreamTrack | null) => void;
+    onError?: (message: string) => void;
 }
 
 const MSE_TIMESLICE_MS = 150;
@@ -76,9 +78,12 @@ export function useScreenShare({
     onLocalMseChunk,
     onRenderFrame,
     onClearCanvas,
+    onScreenAudioTrack,
+    onError,
 }: UseScreenShareProps) {
     const [isSharing, setIsSharing] = useState(false);
     const [videoQuality, setVideoQualityState] = useState<VideoQualityPreset>('balance');
+    const [shareSystemAudio, setShareSystemAudioState] = useState(true);
     const [videoStats, setVideoStats] = useState<VideoStatsSnapshot>(() => {
         const fallback = defaultFallbackVideoConfig();
         return {
@@ -111,6 +116,8 @@ export function useScreenShare({
     const onLocalMseChunkRef = useRef(onLocalMseChunk);
     const onRenderFrameRef = useRef(onRenderFrame);
     const onClearCanvasRef = useRef(onClearCanvas);
+    const onScreenAudioTrackRef = useRef(onScreenAudioTrack);
+    const onErrorRef = useRef(onError);
     const getIsVideoChannelConnectedRef = useRef(getIsVideoChannelConnected);
     const getVideoBufferedAmountRef = useRef(getVideoBufferedAmount);
 
@@ -124,6 +131,8 @@ export function useScreenShare({
         onLocalMseChunkRef.current = onLocalMseChunk;
         onRenderFrameRef.current = onRenderFrame;
         onClearCanvasRef.current = onClearCanvas;
+        onScreenAudioTrackRef.current = onScreenAudioTrack;
+        onErrorRef.current = onError;
         getIsVideoChannelConnectedRef.current = getIsVideoChannelConnected;
         getVideoBufferedAmountRef.current = getVideoBufferedAmount;
     }, [
@@ -136,6 +145,8 @@ export function useScreenShare({
         onLocalMseChunk,
         onRenderFrame,
         onClearCanvas,
+        onScreenAudioTrack,
+        onError,
         getIsVideoChannelConnected,
         getVideoBufferedAmount,
     ]);
@@ -147,7 +158,9 @@ export function useScreenShare({
     const roomConfigRef = useRef<NegotiatedVideoConfig>(defaultFallbackVideoConfig());
     const hasReceivedServerConfigRef = useRef(false);
     const activeCodecRef = useRef<VideoCodecName>('mse');
+    const activeStartMimeRef = useRef<string>('webcodecs:vp9');
     const qualityRef = useRef<VideoQualityPreset>('balance');
+    const shareSystemAudioRef = useRef<boolean>(true);
 
     // Active capture pipeline refs
     const streamRef = useRef<MediaStream | null>(null);
@@ -350,20 +363,26 @@ export function useScreenShare({
         staticDetectorRef.current.reset();
     }, []);
 
-    const stopScreenShare = useCallback(() => {
-        teardownEncoderPipeline();
+    const stopScreenShare = useCallback(
+        (options?: { notifyServer?: boolean }) => {
+            teardownEncoderPipeline();
+            onScreenAudioTrackRef.current?.(null);
 
-        if (streamRef.current) {
-            streamRef.current.getTracks().forEach((track) => track.stop());
-            streamRef.current = null;
-        }
+            if (streamRef.current) {
+                streamRef.current.getTracks().forEach((track) => track.stop());
+                streamRef.current = null;
+            }
 
-        isSharingRef.current = false;
-        setIsSharing(false);
-        onClearCanvasRef.current?.();
-        onLocalShareStopRef.current?.();
-        onSendControlRef.current(createScreenShareStopMessage(userId));
-    }, [teardownEncoderPipeline, userId]);
+            isSharingRef.current = false;
+            setIsSharing(false);
+            onClearCanvasRef.current?.();
+            onLocalShareStopRef.current?.();
+            if (options?.notifyServer !== false) {
+                onSendControlRef.current(createScreenShareStopMessage(userId));
+            }
+        },
+        [teardownEncoderPipeline, userId]
+    );
 
     const startMsePipeline = useCallback(
         (stream: MediaStream) => {
@@ -404,6 +423,7 @@ export function useScreenShare({
             mediaRecorderRef.current = mediaRecorder;
 
             const usedMimeType = mediaRecorder.mimeType || selectedMimeType || 'video/webm';
+            activeStartMimeRef.current = usedMimeType;
             onSendControlRef.current(createScreenShareStartMessage(userId, usedMimeType));
             onLocalShareStartRef.current?.('mse', usedMimeType);
 
@@ -588,6 +608,7 @@ export function useScreenShare({
                 webCodecsEncoderRef.current = encoder;
 
                 const modeHeader = `webcodecs:${codec}`;
+                activeStartMimeRef.current = modeHeader;
                 onSendControlRef.current(createScreenShareStartMessage(userId, modeHeader));
                 onLocalShareStartRef.current?.('webcodecs', modeHeader);
 
@@ -769,20 +790,45 @@ export function useScreenShare({
         [scheduleSnapshotRecovery, startMsePipeline, teardownEncoderPipeline, userId]
     );
 
+    const setShareSystemAudio = useCallback((enabled: boolean) => {
+        shareSystemAudioRef.current = enabled;
+        setShareSystemAudioState(enabled);
+    }, []);
+
     const startScreenShare = useCallback(async () => {
         try {
             const caps = await ensureCapabilities();
             const profile = VIDEO_QUALITY_PROFILES[qualityRef.current];
             const roomCfg = roomConfigRef.current;
 
-            const stream = await navigator.mediaDevices.getDisplayMedia({
-                video: {
-                    width: { ideal: Math.min(profile.maxWidth, roomCfg.maxWidth) },
-                    height: { ideal: Math.min(profile.maxHeight, roomCfg.maxHeight) },
-                    frameRate: { ideal: profile.maxFps, max: profile.maxFps },
-                },
-                audio: false,
-            });
+            const videoConstraints: MediaTrackConstraints = {
+                width: { ideal: Math.min(profile.maxWidth, roomCfg.maxWidth) },
+                height: { ideal: Math.min(profile.maxHeight, roomCfg.maxHeight) },
+                frameRate: { ideal: profile.maxFps, max: profile.maxFps },
+            };
+
+            let stream: MediaStream;
+            try {
+                stream = await navigator.mediaDevices.getDisplayMedia({
+                    video: videoConstraints,
+                    audio: shareSystemAudioRef.current,
+                });
+            } catch (err) {
+                if (
+                    shareSystemAudioRef.current &&
+                    err instanceof DOMException &&
+                    err.name !== 'NotAllowedError' &&
+                    err.name !== 'AbortError'
+                ) {
+                    // Retry video-only on platforms/browsers that reject display audio capture
+                    stream = await navigator.mediaDevices.getDisplayMedia({
+                        video: videoConstraints,
+                        audio: false,
+                    });
+                } else {
+                    throw err;
+                }
+            }
 
             streamRef.current = stream;
             isSharingRef.current = true;
@@ -795,6 +841,14 @@ export function useScreenShare({
                 };
             }
 
+            const audioTrack = stream.getAudioTracks()[0] ?? null;
+            if (audioTrack) {
+                audioTrack.onended = () => {
+                    onScreenAudioTrackRef.current?.(null);
+                };
+            }
+            onScreenAudioTrackRef.current?.(audioTrack);
+
             const selectedCodec = selectLocalVideoEncodeCodec(caps, roomCfg);
             if (selectedCodec === 'mse') {
                 startMsePipeline(stream);
@@ -802,7 +856,16 @@ export function useScreenShare({
                 startWebCodecsPipeline(stream, selectedCodec);
             }
         } catch (err) {
-            console.error('Error starting screen share:', err);
+            // User cancelling the system share dialog is normal and should not toast an error
+            if (
+                !(
+                    err instanceof DOMException &&
+                    (err.name === 'NotAllowedError' || err.name === 'AbortError')
+                )
+            ) {
+                console.error('Error starting screen share:', err);
+                onErrorRef.current?.('Could not start screen sharing.');
+            }
             isSharingRef.current = false;
             setIsSharing(false);
         }
@@ -874,6 +937,19 @@ export function useScreenShare({
         scheduleSnapshotRecovery(200);
     }, [scheduleSnapshotRecovery]);
 
+    const reannounceScreenShare = useCallback(() => {
+        if (!isSharingRef.current || !streamRef.current) return;
+        if (activeCodecRef.current === 'mse') {
+            // Restart MSE MediaRecorder so peers receive a fresh EBML init header
+            startMsePipeline(streamRef.current);
+            return;
+        }
+        onSendControlRef.current(
+            createScreenShareStartMessage(userId, activeStartMimeRef.current)
+        );
+        handleKeyframeRequest();
+    }, [handleKeyframeRequest, startMsePipeline, userId]);
+
     const feedIncomingVideoFrame = useCallback(
         (frame: VideoFramePacket, rawByteLength?: number) => {
             receiverRef.current?.receiveFrame(frame, rawByteLength);
@@ -888,6 +964,7 @@ export function useScreenShare({
     useEffect(() => {
         return () => {
             teardownEncoderPipeline();
+            onScreenAudioTrackRef.current?.(null);
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach((t) => t.stop());
                 streamRef.current = null;
@@ -899,8 +976,11 @@ export function useScreenShare({
         isSharing,
         startScreenShare,
         stopScreenShare,
+        reannounceScreenShare,
         videoQuality,
         setVideoQuality,
+        shareSystemAudio,
+        setShareSystemAudio,
         getVideoCapabilities: ensureCapabilities,
         applyRoomVideoConfig,
         handleKeyframeRequest,

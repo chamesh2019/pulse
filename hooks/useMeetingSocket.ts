@@ -15,6 +15,7 @@ import {
     VideoFramePacket,
 } from '@/modules/video/types';
 import {
+    computeReconnectDelayMs,
     createAudioCapabilitiesMessage,
     createJoinMessage,
     createVideoCapabilitiesMessage,
@@ -24,11 +25,19 @@ import {
     ParsedMessage,
 } from '@/modules/protocol';
 
+export type ConnectionState =
+    | 'idle'
+    | 'connecting'
+    | 'connected'
+    | 'reconnecting'
+    | 'disconnected';
+
 interface UseMeetingSocketProps {
     roomId: string;
     userId: string;
     username: string;
     hostKey?: string | null;
+    enabled?: boolean;
     getAudioCapabilities?: () => Promise<AudioCapabilities>;
     getVideoCapabilities?: () => Promise<VideoCapabilities>;
     onUserListUpdate?: (users: User[]) => void;
@@ -41,7 +50,10 @@ interface UseMeetingSocketProps {
     onScreenData?: (userId: string, data: Uint8Array) => void;
     onScreenShareStart?: (userId: string, mimeType: string) => void;
     onChatData?: (message: ParsedMessage & { type: 'CHAT' }) => void;
+    onReconnected?: () => void;
 }
+
+const MAX_RECONNECT_ATTEMPTS = 8;
 
 function resolveWsBaseUrl(): string {
     const configuredHost = process.env.NEXT_PUBLIC_API_URL?.trim();
@@ -58,6 +70,7 @@ export function useMeetingSocket({
     userId,
     username,
     hostKey,
+    enabled = true,
     getAudioCapabilities,
     getVideoCapabilities,
     onUserListUpdate,
@@ -70,14 +83,20 @@ export function useMeetingSocket({
     onScreenData,
     onScreenShareStart,
     onChatData,
+    onReconnected,
 }: UseMeetingSocketProps) {
     const socketRef = useRef<WebSocket | null>(null);
     const videoSocketRef = useRef<WebSocket | null>(null);
     const [isConnected, setIsConnected] = useState(false);
+    const [connectionState, setConnectionState] = useState<ConnectionState>(
+        enabled ? 'connecting' : 'idle'
+    );
+    const [reconnectAttempt, setReconnectAttempt] = useState(0);
     const [isVideoChannelConnected, setIsVideoChannelConnected] = useState(false);
     const [connectionError, setConnectionError] = useState<{ code: number; reason: string } | null>(
         null
     );
+    const [manualReconnectNonce, setManualReconnectNonce] = useState(0);
 
     // Use refs for callbacks to avoid re-connecting when they change
     const getAudioCapabilitiesRef = useRef(getAudioCapabilities);
@@ -92,8 +111,9 @@ export function useMeetingSocket({
     const onScreenDataRef = useRef(onScreenData);
     const onScreenShareStartRef = useRef(onScreenShareStart);
     const onChatDataRef = useRef(onChatData);
+    const onReconnectedRef = useRef(onReconnected);
 
-    const hasConnectedRef = useRef(false);
+    const hasConnectedOnceRef = useRef(false);
 
     useEffect(() => {
         getAudioCapabilitiesRef.current = getAudioCapabilities;
@@ -108,6 +128,7 @@ export function useMeetingSocket({
         onScreenDataRef.current = onScreenData;
         onScreenShareStartRef.current = onScreenShareStart;
         onChatDataRef.current = onChatData;
+        onReconnectedRef.current = onReconnected;
     }, [
         getAudioCapabilities,
         getVideoCapabilities,
@@ -121,6 +142,7 @@ export function useMeetingSocket({
         onScreenData,
         onScreenShareStart,
         onChatData,
+        onReconnected,
     ]);
 
     const handleIncomingBinary = useCallback(
@@ -176,77 +198,164 @@ export function useMeetingSocket({
         [userId]
     );
 
-    // Primary control / audio / chat WebSocket
+    const reconnectNow = useCallback(() => {
+        setConnectionError(null);
+        setReconnectAttempt(0);
+        setManualReconnectNonce((n) => n + 1);
+    }, []);
+
+    // Primary control / audio / chat WebSocket with exponential-backoff auto-reconnect
     useEffect(() => {
-        const wsBase = resolveWsBaseUrl();
-        let wsUrl = `${wsBase}/room/${encodeURIComponent(roomId)}`;
-        if (hostKey) {
-            wsUrl += `?key=${encodeURIComponent(hostKey)}`;
+        if (!enabled || !roomId || !userId) {
+            return;
         }
 
-        console.log('Connecting to:', wsUrl);
-        hasConnectedRef.current = false;
+        let cancelled = false;
+        let attempt = 0;
+        let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+        let currentSocket: WebSocket | null = null;
 
-        const socket = new WebSocket(wsUrl);
-        socketRef.current = socket;
-        socket.binaryType = 'arraybuffer';
+        const clearReconnectTimer = () => {
+            if (reconnectTimer !== null) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+        };
 
-        socket.onopen = () => {
-            setIsConnected(true);
-            setConnectionError(null);
-            hasConnectedRef.current = true;
+        const connect = (isRetry: boolean) => {
+            if (cancelled) return;
+            clearReconnectTimer();
 
-            const performHandshake = async () => {
-                try {
-                    const [audioCaps, videoCaps] = await Promise.all([
-                        getAudioCapabilitiesRef.current?.() ?? Promise.resolve(null),
-                        getVideoCapabilitiesRef.current?.() ?? Promise.resolve(null),
-                    ]);
+            const wsBase = resolveWsBaseUrl();
+            let wsUrl = `${wsBase}/room/${encodeURIComponent(roomId)}`;
+            if (hostKey) {
+                wsUrl += `?key=${encodeURIComponent(hostKey)}`;
+            }
 
-                    if (audioCaps && socket.readyState === WebSocket.OPEN) {
-                        socket.send(createAudioCapabilitiesMessage(userId, audioCaps));
-                    }
-                    if (videoCaps && socket.readyState === WebSocket.OPEN) {
-                        socket.send(createVideoCapabilitiesMessage(userId, videoCaps));
-                    }
-                } catch (err) {
-                    console.warn('Media capability detection failed:', err);
+            setConnectionState(isRetry ? 'reconnecting' : 'connecting');
+
+            const socket = new WebSocket(wsUrl);
+            currentSocket = socket;
+            socketRef.current = socket;
+            socket.binaryType = 'arraybuffer';
+
+            socket.onopen = () => {
+                if (cancelled || currentSocket !== socket) {
+                    socket.close(1000, 'Superseded');
+                    return;
                 }
 
-                if (socket.readyState === WebSocket.OPEN) {
-                    const joinMessage = createJoinMessage(userId, username);
-                    socket.send(joinMessage);
+                const wasReconnect = hasConnectedOnceRef.current;
+                hasConnectedOnceRef.current = true;
+                attempt = 0;
+
+                setIsConnected(true);
+                setConnectionState('connected');
+                setReconnectAttempt(0);
+                setConnectionError(null);
+
+                const performHandshake = async () => {
+                    try {
+                        const [audioCaps, videoCaps] = await Promise.all([
+                            getAudioCapabilitiesRef.current?.() ?? Promise.resolve(null),
+                            getVideoCapabilitiesRef.current?.() ?? Promise.resolve(null),
+                        ]);
+
+                        if (audioCaps && socket.readyState === WebSocket.OPEN) {
+                            socket.send(createAudioCapabilitiesMessage(userId, audioCaps));
+                        }
+                        if (videoCaps && socket.readyState === WebSocket.OPEN) {
+                            socket.send(createVideoCapabilitiesMessage(userId, videoCaps));
+                        }
+                    } catch (err) {
+                        console.warn('Media capability detection failed:', err);
+                    }
+
+                    if (socket.readyState === WebSocket.OPEN) {
+                        const joinMessage = createJoinMessage(userId, username);
+                        socket.send(joinMessage);
+                        if (wasReconnect) {
+                            onReconnectedRef.current?.();
+                        }
+                    }
+                };
+
+                void performHandshake();
+            };
+
+            socket.onclose = (event) => {
+                if (socketRef.current === socket) {
+                    socketRef.current = null;
+                }
+                if (cancelled || currentSocket !== socket) {
+                    return;
+                }
+
+                setIsConnected(false);
+
+                if (event.code === 4004) {
+                    setConnectionState('disconnected');
+                    setConnectionError({ code: 4004, reason: 'Room not found or not started.' });
+                    return;
+                }
+
+                if (event.code === 1000) {
+                    setConnectionState('disconnected');
+                    return;
+                }
+
+                if (attempt < MAX_RECONNECT_ATTEMPTS) {
+                    const delayMs = computeReconnectDelayMs(attempt);
+                    attempt += 1;
+                    setReconnectAttempt(attempt);
+                    setConnectionState('reconnecting');
+                    reconnectTimer = setTimeout(() => {
+                        connect(true);
+                    }, delayMs);
+                } else {
+                    setConnectionState('disconnected');
+                    setConnectionError({
+                        code: event.code || 1006,
+                        reason: 'Unable to reconnect to the meeting server.',
+                    });
                 }
             };
 
-            void performHandshake();
+            socket.onmessage = (event) => {
+                if (event.data instanceof ArrayBuffer) {
+                    handleIncomingBinary(event.data);
+                }
+            };
         };
 
-        socket.onclose = (event) => {
-            setIsConnected(false);
-            console.log('Socket closed', event.code, event.reason);
-            if (event.code === 4004) {
-                setConnectionError({ code: 4004, reason: 'Room not found or not started.' });
-            } else if (event.code !== 1000 && hasConnectedRef.current) {
-                setConnectionError({ code: event.code, reason: 'Connection lost.' });
+        const handleOnline = () => {
+            if (cancelled) return;
+            if (reconnectTimer !== null) {
+                attempt = Math.min(attempt, 1);
+                connect(true);
             }
         };
 
-        socket.onmessage = (event) => {
-            if (event.data instanceof ArrayBuffer) {
-                handleIncomingBinary(event.data);
-            }
-        };
+        window.addEventListener('online', handleOnline);
+        connect(false);
 
         return () => {
-            socket.close();
-            socketRef.current = null;
+            cancelled = true;
+            clearReconnectTimer();
+            window.removeEventListener('online', handleOnline);
+            setIsConnected(false);
+            if (currentSocket) {
+                currentSocket.close(1000, 'Cleanup');
+            }
+            if (socketRef.current === currentSocket) {
+                socketRef.current = null;
+            }
         };
-    }, [roomId, userId, username, hostKey, handleIncomingBinary]);
+    }, [enabled, roomId, userId, username, hostKey, handleIncomingBinary, manualReconnectNonce]);
 
     // Dedicated video media WebSocket (isolates screen-share bursts from audio TCP buffer)
     useEffect(() => {
-        if (!isConnected || !userId) {
+        if (!enabled || !isConnected || !userId) {
             return;
         }
 
@@ -300,7 +409,7 @@ export function useMeetingSocket({
                 videoSocketRef.current = null;
             }
         };
-    }, [isConnected, roomId, userId, handleIncomingBinary]);
+    }, [enabled, isConnected, roomId, userId, handleIncomingBinary]);
 
     const sendMessage = useCallback((data: Uint8Array): boolean => {
         if (socketRef.current?.readyState === WebSocket.OPEN) {
@@ -393,6 +502,10 @@ export function useMeetingSocket({
 
     return {
         isConnected,
+        connectionState: enabled ? connectionState : 'idle',
+        reconnectAttempt,
+        maxReconnectAttempts: MAX_RECONNECT_ATTEMPTS,
+        reconnectNow,
         isVideoChannelConnected,
         connectionError,
         sendMessage,

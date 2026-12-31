@@ -611,4 +611,96 @@ describe("MeetingRoom Durable Object audio negotiation and relay", () => {
         guest.close();
         host.close();
     });
+
+    it("arbitrates screen share takeover cleanly and drops stray frames or stops from the previous sharer", async () => {
+        const room = `room-share-takeover-${crypto.randomUUID()}`;
+        const alice = await connectRoom(room, "host-key");
+        alice.send(makeCapabilitiesPacket(USER_A, OPUS_CAPS));
+        alice.send(makeVideoCapabilitiesPacket(USER_A, VP9_VIDEO_CAPS));
+        alice.send(makeJoinPacket(USER_A, "Alice"));
+        await alice.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+
+        const bob = await connectRoom(room);
+        bob.send(makeCapabilitiesPacket(USER_B, OPUS_CAPS));
+        bob.send(makeVideoCapabilitiesPacket(USER_B, VP9_VIDEO_CAPS));
+        bob.send(makeJoinPacket(USER_B, "Bob"));
+        await bob.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+
+        const charlie = await connectRoom(room);
+        charlie.send(makeCapabilitiesPacket(USER_C, OPUS_CAPS));
+        charlie.send(makeVideoCapabilitiesPacket(USER_C, VP9_VIDEO_CAPS));
+        charlie.send(makeJoinPacket(USER_C, "Charlie"));
+        await charlie.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+
+        const aliceVideoWs = await connectVideoChannel(room, USER_A);
+        const bobVideoWs = await connectVideoChannel(room, USER_B);
+        const charlieVideoWs = await connectVideoChannel(room, USER_C);
+
+        // Alice starts sharing
+        alice.send(makeScreenShareStartPacket(USER_A, "webcodecs:vp9"));
+        await charlie.waitForStreamType(STREAM_TYPES.SCREEN_SHARE_START, (e) => e.userId === USER_A);
+
+        // Bob takes over screen sharing -> Charlie gets STOP for Alice followed by START for Bob, and Alice gets START for Bob
+        const charlieIdxBeforeTakeover = charlie.received.length;
+        const aliceIdxBeforeTakeover = alice.received.length;
+        bob.send(makeScreenShareStartPacket(USER_B, "webcodecs:vp9"));
+
+        const stopPrev = await charlie.waitForStreamType(
+            STREAM_TYPES.SCREEN_SHARE_STOP,
+            (e) => e.userId === USER_A,
+            charlieIdxBeforeTakeover
+        );
+        expect(stopPrev.userId).toBe(USER_A);
+
+        const bobStartForCharlie = await charlie.waitForStreamType(
+            STREAM_TYPES.SCREEN_SHARE_START,
+            (e) => e.userId === USER_B,
+            charlieIdxBeforeTakeover
+        );
+        expect(bobStartForCharlie.userId).toBe(USER_B);
+
+        const bobStartForAlice = await alice.waitForStreamType(
+            STREAM_TYPES.SCREEN_SHARE_START,
+            (e) => e.userId === USER_B,
+            aliceIdxBeforeTakeover
+        );
+        expect(bobStartForAlice.userId).toBe(USER_B);
+
+        // Stray in-flight frame & stale stop from Alice must NOT reach Charlie or cancel Bob's share
+        const charlieVideoCountBefore = charlieVideoWs.received.length;
+        const charlieStopCountBefore = charlie.received.filter(
+            (m) => m.streamType === STREAM_TYPES.SCREEN_SHARE_STOP
+        ).length;
+
+        aliceVideoWs.send(makeVideoFramePacket(USER_A, new Uint8Array([1, 2, 3, 4])));
+        alice.send(makeEnvelope(USER_A, STREAM_TYPES.SCREEN_SHARE_STOP, new Uint8Array(0)));
+
+        // Bob's frame MUST still relay cleanly to Charlie right after Alice's stray packets
+        const bobFramePayload = new Uint8Array([9, 8, 7, 6]);
+        bobVideoWs.send(makeVideoFramePacket(USER_B, bobFramePayload));
+
+        const relayedBobFrame = await charlieVideoWs.waitForStreamType(
+            STREAM_TYPES.VIDEO_FRAME,
+            (e) => e.userId === USER_B,
+            charlieVideoCountBefore
+        );
+        expect(relayedBobFrame.payload).toEqual(bobFramePayload);
+
+        // Confirm zero stray Alice frames or stale Alice stop messages reached Charlie
+        expect(
+            charlieVideoWs.received
+                .slice(charlieVideoCountBefore)
+                .filter((m) => m.userId === USER_A)
+        ).toHaveLength(0);
+        expect(
+            charlie.received.filter((m) => m.streamType === STREAM_TYPES.SCREEN_SHARE_STOP)
+        ).toHaveLength(charlieStopCountBefore);
+
+        aliceVideoWs.close();
+        bobVideoWs.close();
+        charlieVideoWs.close();
+        charlie.close();
+        bob.close();
+        alice.close();
+    });
 });

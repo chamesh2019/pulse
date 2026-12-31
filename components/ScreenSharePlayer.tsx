@@ -1,8 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { VideoStatsSnapshot, VideoTransportMode } from "@/modules/video/types";
 
 type MseInputFn = (data: Uint8Array) => void;
 type FrameInputFn = (frame: VideoFrame) => void;
+type ZoomMode = "fit" | "100" | "150";
 
 const TARGET_LATENCY = 0.2; // Tuned MSE fallback buffer target (down from 0.5s)
 const MAX_SPEED = 1.5;
@@ -27,9 +28,34 @@ export default function ScreenSharePlayer({
     mimeType?: string;
     videoStats?: VideoStatsSnapshot;
 }) {
+    const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const pendingFrameRef = useRef<VideoFrame | null>(null);
     const rafIdRef = useRef<number | null>(null);
+    const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
+    const [isFullscreen, setIsFullscreen] = useState(false);
+
+    useEffect(() => {
+        const onFullscreenChange = () => {
+            setIsFullscreen(document.fullscreenElement === containerRef.current);
+        };
+        document.addEventListener("fullscreenchange", onFullscreenChange);
+        return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+    }, []);
+
+    const toggleFullscreen = useCallback(async () => {
+        const container = containerRef.current;
+        if (!container) return;
+        try {
+            if (document.fullscreenElement === container) {
+                await document.exitFullscreen();
+            } else if (typeof container.requestFullscreen === "function") {
+                await container.requestFullscreen();
+            }
+        } catch {
+            // Ignore fullscreen errors (e.g., unsupported browser gesture context)
+        }
+    }, []);
 
     const videoRef = useRef<HTMLVideoElement>(null);
     const mediaSourceRef = useRef<MediaSource | null>(null);
@@ -312,24 +338,41 @@ export default function ScreenSharePlayer({
             ? `${Math.max(videoStats.txKbps, videoStats.rxKbps)} kbps`
             : null;
 
+    const mediaClassName =
+        zoomMode === "fit"
+            ? "w-full h-full object-contain"
+            : zoomMode === "100"
+              ? "max-w-none max-h-none"
+              : "w-[150%] h-auto max-w-none";
+
     return (
-        <div className="w-full h-full flex items-center justify-center bg-black rounded-3xl overflow-hidden shadow-2xl border border-white/10 relative group">
-            {mode === "webcodecs" ? (
-                <canvas
-                    ref={canvasRef}
-                    className="w-full h-full object-contain"
-                />
-            ) : (
-                <video
-                    ref={videoRef}
-                    className="w-full h-full object-contain"
-                    autoPlay
-                    playsInline
-                    muted
-                    controls={false}
-                />
-            )}
-            <div className="absolute top-4 right-4 bg-black/70 border border-white/10 backdrop-blur-md px-3 py-1 rounded-full text-[11px] font-mono text-neutral-200 flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+        <div
+            ref={containerRef}
+            className="w-full h-full bg-black rounded-2xl overflow-hidden shadow-2xl border border-white/10 relative group"
+        >
+            <div
+                className={
+                    zoomMode === "fit"
+                        ? "w-full h-full flex items-center justify-center overflow-hidden"
+                        : "w-full h-full overflow-auto flex items-start justify-start p-2"
+                }
+            >
+                {mode === "webcodecs" ? (
+                    <canvas ref={canvasRef} className={mediaClassName} />
+                ) : (
+                    <video
+                        ref={videoRef}
+                        className={mediaClassName}
+                        autoPlay
+                        playsInline
+                        muted
+                        controls={false}
+                    />
+                )}
+            </div>
+
+            {/* Telemetry pill */}
+            <div className="absolute top-3 right-3 bg-black/75 border border-white/10 backdrop-blur-md px-3 py-1 rounded-full text-[11px] font-mono text-neutral-200 flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity pointer-events-none">
                 <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"></span>
                 <span>{badgeCodec}</span>
                 {videoStats && videoStats.width > 0 && (
@@ -339,6 +382,49 @@ export default function ScreenSharePlayer({
                 )}
                 {videoStats && videoStats.fps > 0 && <span>{videoStats.fps} fps</span>}
                 {badgeKbps && <span>{badgeKbps}</span>}
+            </div>
+
+            {/* Zoom & Fullscreen Controls */}
+            <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-black/75 border border-white/10 backdrop-blur-md p-1 rounded-full opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                {(["fit", "100", "150"] as const).map((preset) => (
+                    <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setZoomMode(preset)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-mono transition-colors ${
+                            zoomMode === preset
+                                ? "bg-blue-600 text-white"
+                                : "text-neutral-300 hover:text-white hover:bg-white/10"
+                        }`}
+                        title={preset === "fit" ? "Fit to screen" : `Zoom ${preset}%`}
+                    >
+                        {preset === "fit" ? "Fit" : `${preset}%`}
+                    </button>
+                ))}
+                <div className="w-px h-4 bg-white/15 mx-0.5" />
+                <button
+                    type="button"
+                    onClick={() => void toggleFullscreen()}
+                    className="p-1.5 rounded-full text-neutral-200 hover:text-white hover:bg-white/10 transition-colors"
+                    title={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                    aria-label={isFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                >
+                    {isFullscreen ? (
+                        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="4 14 10 14 10 20" />
+                            <polyline points="20 10 14 10 14 4" />
+                            <line x1="14" y1="10" x2="21" y2="3" />
+                            <line x1="3" y1="21" x2="10" y2="14" />
+                        </svg>
+                    ) : (
+                        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="15 3 21 3 21 9" />
+                            <polyline points="9 21 3 21 3 15" />
+                            <line x1="21" y1="3" x2="14" y2="10" />
+                            <line x1="3" y1="21" x2="10" y2="14" />
+                        </svg>
+                    )}
+                </button>
             </div>
         </div>
     );

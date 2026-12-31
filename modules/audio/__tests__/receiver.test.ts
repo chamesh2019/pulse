@@ -221,4 +221,37 @@ describe('PeerAudioReceiver packet loss, reordering, codec switching, and fallba
 
         manager.close();
     });
+
+    it('reports decoded peer RMS audio activity and forwards setSinkId to the audio output sink', async () => {
+        const { sink } = createRecordingSink();
+        const setSinkId = vi.fn().mockResolvedValue(undefined);
+        sink.setSinkId = setSinkId;
+
+        const activities: Array<{ userId: string; rms: number }> = [];
+        const manager = new AudioPlaybackManager({
+            sink,
+            onPeerAudioActivity: (userId, rms) => {
+                activities.push({ userId, rms });
+            },
+        });
+
+        manager.receiveFrame('speaker-1', makeAdpcmFrame(0, 0.5));
+        const legacyPcm = new Uint8Array(200);
+        const view = new DataView(legacyPcm.buffer);
+        for (let i = 0; i < 100; i++) {
+            view.setInt16(i * 2, 10000, true);
+        }
+        manager.receiveLegacyPcm('speaker-2', legacyPcm);
+
+        expect(activities).toHaveLength(2);
+        expect(activities[0].userId).toBe('speaker-1');
+        expect(activities[0].rms).toBeGreaterThan(0.1);
+        expect(activities[1].userId).toBe('speaker-2');
+        expect(activities[1].rms).toBeGreaterThan(0.2);
+
+        await manager.setSinkId('usb-headset-1');
+        expect(setSinkId).toHaveBeenCalledWith('usb-headset-1');
+
+        manager.close();
+    });
 });
