@@ -13,9 +13,9 @@ import { User, createChatTextMessage, createChatImageMessage, ParsedMessage } fr
 import { AudioCapabilities } from "@/modules/audio/types";
 import { VideoCapabilities, VideoFramePacket, VideoTransportMode } from "@/modules/video/types";
 import Chat, { ChatMessage } from "@/components/Chat";
+import ScreenSharePlayer from "@/components/ScreenSharePlayer";
 
 const AudioHandler = dynamic(() => import('@/components/audioHandler'), { ssr: false });
-const ScreenSharePlayer = dynamic(() => import('@/components/ScreenSharePlayer'), { ssr: false });
 
 export type SidePanelMode = 'users' | 'chat';
 
@@ -50,6 +50,7 @@ export default function MeetingViewer() {
     const [screenShareMode, setScreenShareMode] = useState<VideoTransportMode>('webcodecs');
     const [screenShareMimeType, setScreenShareMimeType] = useState<string>('video/webm; codecs="vp9"');
     const screenShareInputRef = useRef<((data: Uint8Array) => void) | null>(null);
+    const pendingMseChunksRef = useRef<Uint8Array[]>([]);
     const screenShareFrameInputRef = useRef<((frame: VideoFrame) => void) | null>(null);
     const screenShareClearCanvasRef = useRef<(() => void) | null>(null);
 
@@ -59,13 +60,14 @@ export default function MeetingViewer() {
     // --- Refs for sending data via Socket (hook return) ---
     const sendSocketMessageRef = useRef<((data: Uint8Array) => boolean) | null>(null);
     const sendAudioSocketMessageRef = useRef<((data: Uint8Array) => boolean) | null>(null);
-    const sendVideoSocketMessageRef = useRef<((data: Uint8Array, isKeyframe?: boolean) => boolean) | null>(null);
+    const sendVideoSocketMessageRef = useRef<((data: Uint8Array, isKeyframe?: boolean, reliable?: boolean) => boolean) | null>(null);
     const sendAudioCapabilitiesRef = useRef<((caps: AudioCapabilities) => void) | null>(null);
     const sendVideoCapabilitiesRef = useRef<((caps: VideoCapabilities) => void) | null>(null);
     const sendVideoKeyframeRequestRef = useRef<(() => void) | null>(null);
     const feedIncomingVideoFrameRef = useRef<((frame: VideoFramePacket, rawByteLength?: number) => void) | null>(null);
     const resetVideoReceiverRef = useRef<(() => void) | null>(null);
     const isVideoChannelConnectedRef = useRef(false);
+    const getVideoBufferedAmountRef = useRef<() => number>(() => 0);
 
     // --- Callbacks for Hooks ---
 
@@ -89,9 +91,9 @@ export default function MeetingViewer() {
         return false;
     }, []);
 
-    const onSendVideoPacket = useCallback((packet: Uint8Array, isKeyframe = false): boolean => {
+    const onSendVideoPacket = useCallback((packet: Uint8Array, isKeyframe = false, reliable = false): boolean => {
         if (sendVideoSocketMessageRef.current) {
-            return sendVideoSocketMessageRef.current(packet, isKeyframe);
+            return sendVideoSocketMessageRef.current(packet, isKeyframe, reliable);
         }
         return false;
     }, []);
@@ -106,6 +108,7 @@ export default function MeetingViewer() {
 
     const onLocalShareStart = useCallback(
         (mode: VideoTransportMode, mimeType: string) => {
+            pendingMseChunksRef.current.length = 0;
             setScreenShareMode(mode);
             setScreenShareMimeType(mimeType);
             setSharingUserId(currentUserId);
@@ -114,11 +117,16 @@ export default function MeetingViewer() {
     );
 
     const onLocalShareStop = useCallback(() => {
+        pendingMseChunksRef.current.length = 0;
         setSharingUserId(null);
     }, []);
 
     const onLocalMseChunk = useCallback((chunk: Uint8Array) => {
-        screenShareInputRef.current?.(chunk);
+        if (screenShareInputRef.current) {
+            screenShareInputRef.current(chunk);
+        } else {
+            pendingMseChunksRef.current.push(chunk);
+        }
     }, []);
 
     const onRenderVideoFrame = useCallback((frame: VideoFrame) => {
@@ -141,6 +149,7 @@ export default function MeetingViewer() {
     const handleScreenDataIncoming = useCallback(
         (userId: string, data: Uint8Array) => {
             if (data.byteLength === 0) {
+                pendingMseChunksRef.current.length = 0;
                 setSharingUserId(null);
                 resetVideoReceiverRef.current?.();
                 return;
@@ -151,13 +160,18 @@ export default function MeetingViewer() {
                 setSharingUserId(userId);
             }
 
-            screenShareInputRef.current?.(data);
+            if (screenShareInputRef.current) {
+                screenShareInputRef.current(data);
+            } else {
+                pendingMseChunksRef.current.push(data);
+            }
         },
         [sharingUserId]
     );
 
     const handleScreenShareStartIncoming = useCallback((userId: string, mimeType: string) => {
         console.log(`[Page] Screen Share Started by ${userId} with Mime: ${mimeType}`);
+        pendingMseChunksRef.current.length = 0;
         setSharingUserId(userId);
         if (mimeType.startsWith('webcodecs:')) {
             setScreenShareMode('webcodecs');
@@ -221,6 +235,11 @@ export default function MeetingViewer() {
         []
     );
 
+    const getVideoBufferedAmountCb = useCallback(
+        () => getVideoBufferedAmountRef.current(),
+        []
+    );
+
     const {
         isSharing,
         startScreenShare,
@@ -236,6 +255,7 @@ export default function MeetingViewer() {
     } = useScreenShare({
         userId: currentUserId,
         getIsVideoChannelConnected,
+        getVideoBufferedAmount: getVideoBufferedAmountCb,
         onSendControl: onSendControlPacket,
         onSendVideo: onSendVideoPacket,
         onVideoCapabilitiesChanged,
@@ -251,6 +271,7 @@ export default function MeetingViewer() {
         sendMessage,
         sendAudioMessage,
         sendVideoMessage,
+        getVideoBufferedAmount,
         sendAudioCapabilities,
         sendVideoCapabilities,
         sendVideoKeyframeRequest,
@@ -287,10 +308,12 @@ export default function MeetingViewer() {
         feedIncomingVideoFrameRef.current = feedIncomingVideoFrame;
         resetVideoReceiverRef.current = resetVideoReceiver;
         isVideoChannelConnectedRef.current = isVideoChannelConnected;
+        getVideoBufferedAmountRef.current = getVideoBufferedAmount;
     }, [
         sendMessage,
         sendAudioMessage,
         sendVideoMessage,
+        getVideoBufferedAmount,
         sendAudioCapabilities,
         sendVideoCapabilities,
         sendVideoKeyframeRequest,
@@ -421,6 +444,7 @@ export default function MeetingViewer() {
                             <ScreenSharePlayer
                                 mode={screenShareMode}
                                 inputRef={screenShareInputRef}
+                                pendingChunksRef={pendingMseChunksRef}
                                 frameInputRef={screenShareFrameInputRef}
                                 clearCanvasRef={screenShareClearCanvasRef}
                                 mimeType={screenShareMimeType}

@@ -1,5 +1,11 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { VIDEO_FRAME_FLAGS, VIDEO_PROTOCOL_VERSION } from '@/components/constants';
+import {
+    MAX_VIDEO_DELTA_BUFFERED_BYTES,
+    MAX_VIDEO_KEYFRAME_BUFFERED_BYTES,
+    VIDEO_FRAME_FLAGS,
+    VIDEO_PROTOCOL_VERSION,
+    VIDEO_RECOVERY_DRAIN_BYTES,
+} from '@/components/constants';
 import {
     detectVideoCapabilities,
     DetectedVideoCapabilities,
@@ -36,8 +42,9 @@ export type VideoQuality = VideoQualityPreset;
 export interface UseScreenShareProps {
     userId: string;
     getIsVideoChannelConnected?: () => boolean;
+    getVideoBufferedAmount?: () => number;
     onSendControl: (data: Uint8Array) => boolean;
-    onSendVideo: (data: Uint8Array, isKeyframe?: boolean) => boolean;
+    onSendVideo: (data: Uint8Array, isKeyframe?: boolean, reliable?: boolean) => boolean;
     onVideoCapabilitiesChanged?: (caps: VideoCapabilities) => void;
     onRequestKeyframe?: () => void;
     onLocalShareStart?: (mode: 'webcodecs' | 'mse', mimeType: string) => void;
@@ -59,6 +66,7 @@ interface TrackProcessorConstructor {
 export function useScreenShare({
     userId,
     getIsVideoChannelConnected,
+    getVideoBufferedAmount,
     onSendControl,
     onSendVideo,
     onVideoCapabilitiesChanged,
@@ -104,6 +112,7 @@ export function useScreenShare({
     const onRenderFrameRef = useRef(onRenderFrame);
     const onClearCanvasRef = useRef(onClearCanvas);
     const getIsVideoChannelConnectedRef = useRef(getIsVideoChannelConnected);
+    const getVideoBufferedAmountRef = useRef(getVideoBufferedAmount);
 
     useEffect(() => {
         onSendControlRef.current = onSendControl;
@@ -116,6 +125,7 @@ export function useScreenShare({
         onRenderFrameRef.current = onRenderFrame;
         onClearCanvasRef.current = onClearCanvas;
         getIsVideoChannelConnectedRef.current = getIsVideoChannelConnected;
+        getVideoBufferedAmountRef.current = getVideoBufferedAmount;
     }, [
         onSendControl,
         onSendVideo,
@@ -127,6 +137,7 @@ export function useScreenShare({
         onRenderFrame,
         onClearCanvas,
         getIsVideoChannelConnected,
+        getVideoBufferedAmount,
     ]);
 
     // Capabilities & negotiated config refs
@@ -145,8 +156,16 @@ export function useScreenShare({
     const captureAbortRef = useRef<AbortController | null>(null);
     const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const diffCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+    const snapshotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const snapshotCtxRef = useRef<CanvasRenderingContext2D | null>(null);
     const staticDetectorRef = useRef<StaticFrameDetector>(new StaticFrameDetector());
     const receiverRef = useRef<WebCodecsVideoReceiver | null>(null);
+    const pendingCongestionRecoveryRef = useRef(false);
+    const lastRecoveryKeyframeAtMsRef = useRef(-Infinity);
+    const lastFrameTimestampUsRef = useRef<number | null>(null);
+    const lastFrameCapturedAtMsRef = useRef(-Infinity);
+    const syntheticKeyframeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const mseSendChainRef = useRef<Promise<void>>(Promise.resolve());
 
     // Telemetry refs
     const txFramesRef = useRef(0);
@@ -300,6 +319,10 @@ export function useScreenShare({
     }, []);
 
     const teardownEncoderPipeline = useCallback(() => {
+        if (syntheticKeyframeTimerRef.current !== null) {
+            clearTimeout(syntheticKeyframeTimerRef.current);
+            syntheticKeyframeTimerRef.current = null;
+        }
         if (captureAbortRef.current) {
             captureAbortRef.current.abort();
             captureAbortRef.current = null;
@@ -316,6 +339,14 @@ export function useScreenShare({
             }
         }
         mediaRecorderRef.current = null;
+        if (snapshotCanvasRef.current) {
+            snapshotCanvasRef.current.width = 0;
+            snapshotCanvasRef.current.height = 0;
+        }
+        pendingCongestionRecoveryRef.current = false;
+        lastFrameTimestampUsRef.current = null;
+        lastFrameCapturedAtMsRef.current = -Infinity;
+        mseSendChainRef.current = Promise.resolve();
         staticDetectorRef.current.reset();
     }, []);
 
@@ -376,20 +407,30 @@ export function useScreenShare({
             onSendControlRef.current(createScreenShareStartMessage(userId, usedMimeType));
             onLocalShareStartRef.current?.('mse', usedMimeType);
 
+            // Serialize async Blob -> ArrayBuffer conversions so WebM EBML clusters stay strictly ordered
+            // and transmit reliably (dropping a mid-stream WebM chunk permanently breaks MSE decoding).
             mediaRecorder.ondataavailable = (event) => {
                 if (event.data.size > 0) {
-                    void event.data.arrayBuffer().then((buffer) => {
-                        const chunk = new Uint8Array(buffer);
-                        const packet = createScreenShareMessage(userId, chunk);
-                        const sent = onSendVideoRef.current(packet, false);
-                        if (sent) {
-                            txFramesRef.current += 1;
-                            txBytesRef.current += packet.byteLength;
-                        } else {
-                            droppedBackpressureRef.current += 1;
-                        }
-                        onLocalMseChunkRef.current?.(chunk);
-                    });
+                    const blob = event.data;
+                    mseSendChainRef.current = mseSendChainRef.current
+                        .then(async () => {
+                            if (mediaRecorderRef.current !== mediaRecorder) return;
+                            const buffer = await blob.arrayBuffer();
+                            if (mediaRecorderRef.current !== mediaRecorder) return;
+                            const chunk = new Uint8Array(buffer);
+                            const packet = createScreenShareMessage(userId, chunk);
+                            const sent = onSendVideoRef.current(packet, false, true);
+                            if (sent) {
+                                txFramesRef.current += 1;
+                                txBytesRef.current += packet.byteLength;
+                            } else {
+                                droppedBackpressureRef.current += 1;
+                            }
+                            onLocalMseChunkRef.current?.(chunk);
+                        })
+                        .catch((err) => {
+                            console.warn('MSE chunk serialization error:', err);
+                        });
                 }
             };
 
@@ -397,6 +438,72 @@ export function useScreenShare({
         },
         [teardownEncoderPipeline, userId]
     );
+
+    const scheduleSnapshotRecovery = useCallback((delayMs: number) => {
+        if (syntheticKeyframeTimerRef.current !== null) return;
+
+        const attemptSynthesize = () => {
+            syntheticKeyframeTimerRef.current = null;
+            const encoder = webCodecsEncoderRef.current;
+            if (!encoder || !isSharingRef.current) return;
+            if (!encoder.hasPendingKeyframe && !pendingCongestionRecoveryRef.current) {
+                return;
+            }
+
+            const nowMs = performance.now();
+            const bufferedBytes = getVideoBufferedAmountRef.current?.() ?? 0;
+
+            if (pendingCongestionRecoveryRef.current) {
+                if (
+                    bufferedBytes > VIDEO_RECOVERY_DRAIN_BYTES ||
+                    nowMs - lastRecoveryKeyframeAtMsRef.current < 1000
+                ) {
+                    syntheticKeyframeTimerRef.current = setTimeout(attemptSynthesize, 350);
+                    return;
+                }
+                pendingCongestionRecoveryRef.current = false;
+                lastRecoveryKeyframeAtMsRef.current = nowMs;
+                encoder.requestKeyframe();
+            } else if (bufferedBytes > MAX_VIDEO_KEYFRAME_BUFFERED_BYTES) {
+                syntheticKeyframeTimerRef.current = setTimeout(attemptSynthesize, 350);
+                return;
+            }
+
+            const snapshot = snapshotCanvasRef.current;
+            if (
+                !snapshot ||
+                snapshot.width === 0 ||
+                snapshot.height === 0 ||
+                typeof VideoFrame === 'undefined'
+            ) {
+                return;
+            }
+
+            // Keep synthesized VideoFrame timestamp strictly monotonic on the same clock base as TrackProcessor
+            const elapsedUs =
+                lastFrameCapturedAtMsRef.current > -Infinity
+                    ? Math.max(1000, Math.round((nowMs - lastFrameCapturedAtMsRef.current) * 1000))
+                    : 1000;
+            const synthTimestampUs =
+                lastFrameTimestampUsRef.current !== null
+                    ? lastFrameTimestampUsRef.current + elapsedUs
+                    : Math.round(nowMs * 1000);
+
+            lastFrameTimestampUsRef.current = synthTimestampUs;
+            lastFrameCapturedAtMsRef.current = nowMs;
+
+            const synthFrame = new VideoFrame(snapshot, {
+                timestamp: synthTimestampUs,
+            });
+            try {
+                encoder.encodeFrame(synthFrame, nowMs);
+            } finally {
+                synthFrame.close();
+            }
+        };
+
+        syntheticKeyframeTimerRef.current = setTimeout(attemptSynthesize, delayMs);
+    }, []);
 
     const startWebCodecsPipeline = useCallback(
         (initialStream: MediaStream, initialCodec: WebCodecsVideoCodecName) => {
@@ -445,8 +552,10 @@ export function useScreenShare({
                             txWidthRef.current = framePacket.width;
                             txHeightRef.current = framePacket.height;
                         } else {
+                            // Wait for send buffer to drain before emitting a single recovery keyframe
                             droppedBackpressureRef.current += 1;
-                            encoder.requestKeyframe();
+                            pendingCongestionRecoveryRef.current = true;
+                            scheduleSnapshotRecovery(350);
                         }
                     },
                     onError: (err) => {
@@ -486,6 +595,26 @@ export function useScreenShare({
                     try {
                         if (abortController.signal.aborted) return;
 
+                        // Pre-encode WebSocket congestion guard: avoid encoding & creating keyframe storms
+                        const bufferedBytes = getVideoBufferedAmountRef.current?.() ?? 0;
+                        if (pendingCongestionRecoveryRef.current) {
+                            if (
+                                bufferedBytes > VIDEO_RECOVERY_DRAIN_BYTES ||
+                                nowMs - lastRecoveryKeyframeAtMsRef.current < 1000
+                            ) {
+                                droppedBackpressureRef.current += 1;
+                                return;
+                            }
+                            pendingCongestionRecoveryRef.current = false;
+                            lastRecoveryKeyframeAtMsRef.current = nowMs;
+                            encoder.requestKeyframe();
+                        } else if (bufferedBytes > MAX_VIDEO_DELTA_BUFFERED_BYTES) {
+                            droppedBackpressureRef.current += 1;
+                            pendingCongestionRecoveryRef.current = true;
+                            scheduleSnapshotRecovery(350);
+                            return;
+                        }
+
                         let shouldEncode = true;
                         const forceKeyframe = encoder.hasPendingKeyframe;
                         const diffCtx = diffCtxRef.current;
@@ -514,6 +643,28 @@ export function useScreenShare({
                             return;
                         }
 
+                        // Save last active frame to an offscreen 2D canvas (never holding a VideoFrame)
+                        // so on-demand keyframe requests work even when Chrome pauses static screen capture
+                        if (typeof document !== 'undefined') {
+                            const fw = frame.displayWidth || frame.codedWidth;
+                            const fh = frame.displayHeight || frame.codedHeight;
+                            if (fw > 0 && fh > 0) {
+                                if (!snapshotCanvasRef.current) {
+                                    snapshotCanvasRef.current = document.createElement('canvas');
+                                    snapshotCtxRef.current =
+                                        snapshotCanvasRef.current.getContext('2d');
+                                }
+                                if (
+                                    snapshotCanvasRef.current.width !== fw ||
+                                    snapshotCanvasRef.current.height !== fh
+                                ) {
+                                    snapshotCanvasRef.current.width = fw;
+                                    snapshotCanvasRef.current.height = fh;
+                                }
+                                snapshotCtxRef.current?.drawImage(frame, 0, 0, fw, fh);
+                            }
+                        }
+
                         if (onRenderFrameRef.current) {
                             try {
                                 onRenderFrameRef.current(frame.clone());
@@ -522,6 +673,8 @@ export function useScreenShare({
                             }
                         }
 
+                        lastFrameTimestampUsRef.current = frame.timestamp;
+                        lastFrameCapturedAtMsRef.current = nowMs;
                         encoder.encodeFrame(frame, nowMs);
                     } finally {
                         frame.close();
@@ -613,7 +766,7 @@ export function useScreenShare({
 
             launchWebCodecs(initialStream, initialCodec);
         },
-        [startMsePipeline, teardownEncoderPipeline, userId]
+        [scheduleSnapshotRecovery, startMsePipeline, teardownEncoderPipeline, userId]
     );
 
     const startScreenShare = useCallback(async () => {
@@ -711,8 +864,15 @@ export function useScreenShare({
     }, []);
 
     const handleKeyframeRequest = useCallback(() => {
-        webCodecsEncoderRef.current?.requestKeyframe();
-    }, []);
+        const encoder = webCodecsEncoderRef.current;
+        if (!encoder) return;
+        encoder.requestKeyframe();
+
+        // Active capture streams fulfill the keyframe on the next real frame (~66ms).
+        // If the screen is static and Chrome's MediaStreamTrackProcessor pauses emitting frames,
+        // synthesize a clean keyframe from the 2D snapshot canvas after a short 200ms grace period.
+        scheduleSnapshotRecovery(200);
+    }, [scheduleSnapshotRecovery]);
 
     const feedIncomingVideoFrame = useCallback(
         (frame: VideoFramePacket, rawByteLength?: number) => {

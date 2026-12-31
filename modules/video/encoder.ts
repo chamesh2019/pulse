@@ -69,6 +69,8 @@ export class WebCodecsVideoEncoder {
     private latestDescription: Uint8Array | null = null;
 
     private sequence = 0;
+    private baseTimestampUs: number | null = null;
+    private lastTimestampMs = 0;
     private forceNextKeyframe = true;
     private configChangedPending = true;
     private lastKeyframeAtMs = -Infinity;
@@ -140,7 +142,17 @@ export class WebCodecsVideoEncoder {
 
                     const seq = this.sequence;
                     this.sequence = (this.sequence + 1) & 0xffff;
-                    const timestampMs = Math.max(0, Math.round(chunk.timestamp / 1000)) >>> 0;
+                    if (this.baseTimestampUs === null) {
+                        this.baseTimestampUs = chunk.timestamp;
+                    }
+                    const rawDeltaMs = Math.max(
+                        0,
+                        Math.round((chunk.timestamp - this.baseTimestampUs) / 1000)
+                    );
+                    const timestampMs =
+                        (rawDeltaMs >= this.lastTimestampMs ? rawDeltaMs : this.lastTimestampMs + 1) >>>
+                        0;
+                    this.lastTimestampMs = timestampMs;
                     const durationMs =
                         chunk.duration && chunk.duration > 0
                             ? Math.round(chunk.duration / 1000)
@@ -175,6 +187,10 @@ export class WebCodecsVideoEncoder {
         });
 
         try {
+            if (dimensionsChanged && this.encoder.state === 'configured') {
+                // Flush/discard stale queued frames from old dimensions before reconfiguring
+                this.encoder.reset();
+            }
             this.encoder.configure(config);
             this.configuredWidth = width;
             this.configuredHeight = height;
