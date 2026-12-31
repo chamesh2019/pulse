@@ -19,7 +19,7 @@
 
 ## 🛠️ Technology Stack
 
-- **Runtime & Deployment**: [Cloudflare Workers](https://workers.cloudflare.com/), [Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/), [Durable Objects](https://developers.cloudflare.com/durable-objects/) (SQLite-backed `MeetingRoom`), and [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) with typed `cloudflare.config.ts`
+- **Runtime & Deployment**: [Cloudflare Workers](https://workers.cloudflare.com/), [Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/), [Durable Objects](https://developers.cloudflare.com/durable-objects/) (`MeetingRoom` using the **WebSocket Hibernation API** with zero-SQLite attachment state recovery), and [Cloudflare CLI (`cf`)](https://developers.cloudflare.com/cf/) with typed `cloudflare.config.ts`
 - **Web Framework**: [vinext](https://github.com/cloudflare/vinext) (Next.js App Router on Vite 8 + `@cloudflare/vite-plugin`), React 19, TypeScript, Tailwind CSS 4
 - **Audio Capture**: Web Audio API `AudioWorklet` (`20 ms` Float32 framing)
 - **Audio Compression**:
@@ -103,7 +103,7 @@ pulse/
 ├── worker/
 │   ├── index.ts                      # Unified Worker entry (/ws -> DO, rest -> vinext)
 │   ├── wsEntry.ts                    # /ws router & MeetingRoom export
-│   ├── meetingRoom.ts                # Durable Object room relay, dual-channel video isolation & codec negotiation
+│   ├── meetingRoom.ts                # Hibernatable Durable Object room relay, dual-channel video isolation & codec negotiation
 │   ├── audioNegotiation.ts           # Room audio codec intersection & fallback negotiation
 │   ├── videoNegotiation.ts           # Room video codec intersection & fallback negotiation
 │   ├── constants.ts                  # Worker stream type constants

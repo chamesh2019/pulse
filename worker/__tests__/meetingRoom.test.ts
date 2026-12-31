@@ -1,3 +1,5 @@
+/// <reference types="@cloudflare/vitest-plugin/types" />
+import { evictDurableObject } from "cloudflare:test";
 import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { AudioCapabilities, NegotiatedAudioConfig } from "../audioNegotiation";
@@ -483,6 +485,83 @@ describe("MeetingRoom Durable Object audio negotiation and relay", () => {
         // Viewer keyframe request helper works cleanly
         guest.send(makeKeyframeRequestPacket(USER_B));
 
+        hostVideoWs.close();
+        guestVideoWs.close();
+        guest.close();
+        host.close();
+    });
+
+    it("preserves users, codec configs, active screen share, and dedicated video channels across Durable Object hibernation eviction", async () => {
+        const room = `room-hibernate-${crypto.randomUUID()}`;
+        const host = await connectRoom(room, "host-key");
+        host.send(makeCapabilitiesPacket(USER_A, OPUS_CAPS));
+        host.send(makeVideoCapabilitiesPacket(USER_A, VP9_VIDEO_CAPS));
+        host.send(makeJoinPacket(USER_A, "Alice"));
+        await host.waitForStreamType(STREAM_TYPES.AUDIO_CONFIG);
+        await host.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+
+        const guest = await connectRoom(room);
+        guest.send(makeCapabilitiesPacket(USER_B, OPUS_CAPS));
+        guest.send(makeVideoCapabilitiesPacket(USER_B, VP9_VIDEO_CAPS));
+        guest.send(makeJoinPacket(USER_B, "Bob"));
+        await guest.waitForStreamType(STREAM_TYPES.USER_LIST_UPDATE);
+
+        const hostVideoWs = await connectVideoChannel(room, USER_A);
+        const guestVideoWs = await connectVideoChannel(room, USER_B);
+
+        // Start active WebCodecs screen share before eviction
+        host.send(makeScreenShareStartPacket(USER_A, "webcodecs:vp9"));
+        await guest.waitForStreamType(STREAM_TYPES.SCREEN_SHARE_START);
+
+        // Evict the Durable Object (hibernating WebSockets & wiping all in-memory state!)
+        const stub = exports.MeetingRoom.getByName(room);
+        await evictDurableObject(stub, { webSockets: "hibernate" });
+
+        // 1. Audio frame wakes the DO and relays cleanly to Bob
+        const audioPayload = new Uint8Array([1, 1, 5, 1, 1, 0, 20, 0, 0, 0, 224, 1, 192, 3, 7, 8, 9]);
+        host.send(makeAudioFramePacket(USER_A, audioPayload));
+        const relayedAudio = await guest.waitForStreamType(STREAM_TYPES.AUDIO_FRAME);
+        expect(relayedAudio.userId).toBe(USER_A);
+        expect(relayedAudio.payload).toEqual(audioPayload);
+
+        // 2. Video frame over dedicated channel still routes strictly to Bob's video socket
+        const videoPayload = new Uint8Array([1, 1, 1, 0, 2, 0, 40, 0, 0, 0, 0x80, 0x07, 0x38, 0x04, 15, 0, 0, 0, 66, 0, 0xaa, 0xbb]);
+        hostVideoWs.send(makeVideoFramePacket(USER_A, videoPayload));
+        const relayedVideo = await guestVideoWs.waitForStreamType(STREAM_TYPES.VIDEO_FRAME);
+        expect(relayedVideo.userId).toBe(USER_A);
+        expect(relayedVideo.payload).toEqual(videoPayload);
+        expect(
+            guest.received.filter((m) => m.streamType === STREAM_TYPES.VIDEO_FRAME)
+        ).toHaveLength(0);
+
+        // 3. Late joiner after hibernation still gets full participant list, Opus+VP9 configs, SCREEN_SHARE_START, and triggers keyframe request
+        const hostIdxBeforeLate = host.received.length;
+        const lateJoiner = await connectRoom(room);
+        lateJoiner.send(makeCapabilitiesPacket(USER_C, OPUS_CAPS));
+        lateJoiner.send(makeVideoCapabilitiesPacket(USER_C, VP9_VIDEO_CAPS));
+        lateJoiner.send(makeJoinPacket(USER_C, "Charlie"));
+
+        const lateAudioCfg = await lateJoiner.waitForStreamType(STREAM_TYPES.AUDIO_CONFIG);
+        expect(decodeAudioConfig(lateAudioCfg).codec).toBe("opus");
+
+        const lateVideoCfg = await lateJoiner.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+        expect(decodeVideoConfig(lateVideoCfg).codec).toBe("vp9");
+
+        const lateShareStart = await lateJoiner.waitForStreamType(STREAM_TYPES.SCREEN_SHARE_START);
+        expect(decoder.decode(lateShareStart.payload)).toBe("webcodecs:vp9");
+
+        const keyReq = await host.waitForStreamType(
+            STREAM_TYPES.VIDEO_KEYFRAME_REQUEST,
+            undefined,
+            hostIdxBeforeLate
+        );
+        expect(keyReq.userId).toBe(USER_C);
+
+        // Verify user list has all 3 peers restored across eviction
+        const lateUserList = await lateJoiner.waitForStreamType(STREAM_TYPES.USER_LIST_UPDATE);
+        expect(lateUserList.payload[0]).toBe(3);
+
+        lateJoiner.close();
         hostVideoWs.close();
         guestVideoWs.close();
         guest.close();
