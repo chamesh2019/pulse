@@ -26,6 +26,26 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 500;
+const TAG_PRIMARY = "primary";
+const TAG_VIDEO = "video";
+const TAG_REJECTED = "rejected";
+
+interface PrimarySocketAttachment {
+    channel: "primary";
+    userID?: string;
+    username?: string;
+    audioCaps?: AudioCapabilities;
+    videoCaps?: VideoCapabilities;
+    sharingMode?: "webcodecs" | "mse" | null;
+    sharingMimeType?: string | null;
+}
+
+interface VideoSocketAttachment {
+    channel: "video";
+    userID: string;
+}
+
+type SocketAttachment = PrimarySocketAttachment | VideoSocketAttachment;
 
 function toUint8Array(data: unknown): Uint8Array | null {
     if (data instanceof Uint8Array) return data;
@@ -41,6 +61,17 @@ function toUint8Array(data: unknown): Uint8Array | null {
     return null;
 }
 
+function isSendableCloseCode(code: number): boolean {
+    return (
+        code >= 1000 &&
+        code < 5000 &&
+        code !== 1004 &&
+        code !== 1005 &&
+        code !== 1006 &&
+        code !== 1015
+    );
+}
+
 export class MeetingRoom extends DurableObject<unknown> {
 
     sessions: Set<WebSocket> = new Set();
@@ -54,18 +85,109 @@ export class MeetingRoom extends DurableObject<unknown> {
     videoSessionsByUserId: Map<string, WebSocket> = new Map();
     videoSessionToUserId: Map<WebSocket, string> = new Map();
 
-    constructor(ctx: DurableObjectState, env: unknown) {
-        super(ctx, env);
-    }
-
     hostKey: string | null = null;
 
+    // Ephemeral MSE init cache (only needed while active MSE stream is flowing; WebCodecs uses on-demand keyframes)
     screenShareInitSegment: Uint8Array | null = null;
     activeScreenShareUserId: string | null = null;
     activeScreenShareMimeType: string | null = null;
     activeScreenShareMode: "webcodecs" | "mse" | null = null;
     activeScreenShareSession: WebSocket | null = null;
     lastKeyframeForwardMs = 0;
+
+    constructor(ctx: DurableObjectState, env: unknown) {
+        super(ctx, env);
+        this.restoreStateFromHibernation();
+    }
+
+    /**
+     * Rehydrates in-memory session maps from hibernated WebSocket attachments
+     * with zero SQLite reads/writes when the Durable Object wakes from hibernation.
+     */
+    private restoreStateFromHibernation(): void {
+        const primarySockets = this.ctx.getWebSockets(TAG_PRIMARY);
+        for (const ws of primarySockets) {
+            this.sessions.add(ws);
+            const attachment = this.readAttachment(ws);
+            if (!attachment || attachment.channel !== "primary") continue;
+
+            if (attachment.userID && attachment.username !== undefined) {
+                this.users.set(ws, {
+                    userID: attachment.userID,
+                    username: attachment.username,
+                });
+            }
+            if (attachment.audioCaps) {
+                this.audioCapabilities.set(ws, attachment.audioCaps);
+            }
+            if (attachment.videoCaps) {
+                this.videoCapabilities.set(ws, attachment.videoCaps);
+            }
+            if (attachment.userID && attachment.sharingMode) {
+                this.activeScreenShareUserId = attachment.userID;
+                this.activeScreenShareMode = attachment.sharingMode;
+                this.activeScreenShareMimeType = attachment.sharingMimeType ?? null;
+                this.activeScreenShareSession = ws;
+            }
+        }
+
+        const videoSockets = this.ctx.getWebSockets(TAG_VIDEO);
+        for (const ws of videoSockets) {
+            const attachment = this.readAttachment(ws);
+            if (attachment && attachment.channel === "video" && attachment.userID) {
+                this.videoSessionsByUserId.set(attachment.userID, ws);
+                this.videoSessionToUserId.set(ws, attachment.userID);
+            }
+        }
+
+        if (this.users.size > 0) {
+            const activeAudioCaps: AudioCapabilities[] = [];
+            const activeVideoCaps: VideoCapabilities[] = [];
+            for (const ws of this.users.keys()) {
+                const aCaps = this.audioCapabilities.get(ws);
+                if (aCaps) activeAudioCaps.push(aCaps);
+                const vCaps = this.videoCapabilities.get(ws);
+                if (vCaps) activeVideoCaps.push(vCaps);
+            }
+            this.currentAudioConfig = negotiateRoomAudioConfig(activeAudioCaps, "restored");
+            this.currentVideoConfig = negotiateRoomVideoConfig(activeVideoCaps, "restored");
+        }
+    }
+
+    private readAttachment(ws: WebSocket): SocketAttachment | null {
+        try {
+            const raw = ws.deserializeAttachment() as SocketAttachment | null | undefined;
+            return raw && typeof raw === "object" ? raw : null;
+        } catch {
+            return null;
+        }
+    }
+
+    private syncPrimaryAttachment(ws: WebSocket): void {
+        const user = this.users.get(ws);
+        const isActiveSharer = Boolean(user && user.userID === this.activeScreenShareUserId);
+        const attachment: PrimarySocketAttachment = {
+            channel: "primary",
+            ...(user ? { userID: user.userID, username: user.username } : {}),
+            ...(this.audioCapabilities.has(ws)
+                ? { audioCaps: this.audioCapabilities.get(ws) }
+                : {}),
+            ...(this.videoCapabilities.has(ws)
+                ? { videoCaps: this.videoCapabilities.get(ws) }
+                : {}),
+            ...(isActiveSharer
+                ? {
+                      sharingMode: this.activeScreenShareMode,
+                      sharingMimeType: this.activeScreenShareMimeType,
+                  }
+                : {}),
+        };
+        try {
+            ws.serializeAttachment(attachment);
+        } catch (err) {
+            console.error("Failed to serialize WebSocket attachment:", err);
+        }
+    }
 
     async fetch(request: Request): Promise<Response> {
         if (request.method === "OPTIONS") {
@@ -74,7 +196,7 @@ export class MeetingRoom extends DurableObject<unknown> {
                     "Access-Control-Allow-Origin": "*",
                     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
                     "Access-Control-Allow-Headers": "Content-Type",
-                }
+                },
             });
         }
 
@@ -89,15 +211,19 @@ export class MeetingRoom extends DurableObject<unknown> {
 
         // Dedicated video channel attaches to an already-active room without affecting room creation/user lists
         if (channel === "video") {
-            if (this.sessions.size === 0 || !channelUserId || channelUserId.length !== USER_ID_LENGTH) {
+            if (
+                this.sessions.size === 0 ||
+                !channelUserId ||
+                channelUserId.length !== USER_ID_LENGTH
+            ) {
                 const { 0: client, 1: server } = new WebSocketPair();
-                server.accept();
+                this.ctx.acceptWebSocket(server, [TAG_REJECTED]);
                 server.close(4004, "Room not found");
                 return new Response(null, { status: 101, webSocket: client });
             }
 
             const { 0: client, 1: server } = new WebSocketPair();
-            this.handleVideoChannelSession(server, channelUserId);
+            this.acceptVideoChannelSocket(server, channelUserId);
             return new Response(null, { status: 101, webSocket: client });
         }
 
@@ -109,14 +235,14 @@ export class MeetingRoom extends DurableObject<unknown> {
             } else {
                 console.log("Rejecting guest join for empty room");
                 const { 0: client, 1: server } = new WebSocketPair();
-                server.accept();
+                this.ctx.acceptWebSocket(server, [TAG_REJECTED]);
                 server.close(4004, "Room not found");
                 return new Response(null, { status: 101, webSocket: client });
             }
         }
 
         const { 0: client, 1: server } = new WebSocketPair();
-        this.handleSession(server);
+        this.acceptPrimarySocket(server);
 
         return new Response(null, {
             status: 101,
@@ -124,13 +250,18 @@ export class MeetingRoom extends DurableObject<unknown> {
         });
     }
 
-    private handleVideoChannelSession(session: WebSocket, userId: string): void {
-        session.binaryType = "arraybuffer";
-        session.accept();
+    private acceptPrimarySocket(session: WebSocket): void {
+        this.ctx.acceptWebSocket(session, [TAG_PRIMARY]);
+        this.sessions.add(session);
+        const initialAttachment: PrimarySocketAttachment = { channel: "primary" };
+        session.serializeAttachment(initialAttachment);
+    }
 
+    private acceptVideoChannelSocket(session: WebSocket, userId: string): void {
         const previous = this.videoSessionsByUserId.get(userId);
         if (previous && previous !== session) {
             this.videoSessionToUserId.delete(previous);
+            this.videoSessionsByUserId.delete(userId);
             try {
                 previous.close(1000, "Replaced by new video channel");
             } catch {
@@ -138,26 +269,115 @@ export class MeetingRoom extends DurableObject<unknown> {
             }
         }
 
+        this.ctx.acceptWebSocket(session, [TAG_VIDEO, `uid:${userId}`]);
+        const attachment: VideoSocketAttachment = {
+            channel: "video",
+            userID: userId,
+        };
+        session.serializeAttachment(attachment);
+
         this.videoSessionsByUserId.set(userId, session);
         this.videoSessionToUserId.set(session, userId);
+    }
 
-        session.addEventListener("message", (event) => {
-            const data = toUint8Array(event.data);
-            if (data) {
-                this.handleVideoMediaPacket(userId, data);
-            } else if (event.data instanceof Blob) {
-                void event.data.arrayBuffer().then((buf) => {
-                    this.handleVideoMediaPacket(userId, new Uint8Array(buf));
-                });
+    webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
+        const data = toUint8Array(message);
+        if (!data) {
+            return;
+        }
+
+        const videoUserId = this.videoSessionToUserId.get(ws);
+        if (videoUserId !== undefined) {
+            this.handleVideoMediaPacket(videoUserId, data);
+            return;
+        }
+
+        if (this.sessions.has(ws)) {
+            this.handleBinaryMessage(ws, data);
+        }
+    }
+
+    webSocketClose(
+        ws: WebSocket,
+        code: number,
+        reason: string,
+        _wasClean: boolean
+    ): void {
+        this.handleSocketDisconnect(ws);
+        try {
+            if (isSendableCloseCode(code)) {
+                ws.close(code, reason);
+            } else {
+                ws.close();
             }
-        });
+        } catch {
+            // Already closed
+        }
+    }
 
-        session.addEventListener("close", () => {
+    webSocketError(ws: WebSocket, _error: unknown): void {
+        this.handleSocketDisconnect(ws);
+        try {
+            ws.close(1011, "WebSocket error");
+        } catch {
+            // Already closed
+        }
+    }
+
+    private handleSocketDisconnect(session: WebSocket): void {
+        // Dedicated video channel disconnect
+        const videoUserId = this.videoSessionToUserId.get(session);
+        if (videoUserId !== undefined) {
             this.videoSessionToUserId.delete(session);
-            if (this.videoSessionsByUserId.get(userId) === session) {
-                this.videoSessionsByUserId.delete(userId);
+            if (this.videoSessionsByUserId.get(videoUserId) === session) {
+                this.videoSessionsByUserId.delete(videoUserId);
             }
-        });
+            return;
+        }
+
+        // Ignore rejected or already-cleaned sockets
+        if (!this.sessions.has(session)) {
+            return;
+        }
+
+        const user = this.users.get(session);
+        if (user) {
+            const videoWs = this.videoSessionsByUserId.get(user.userID);
+            if (videoWs) {
+                this.videoSessionsByUserId.delete(user.userID);
+                this.videoSessionToUserId.delete(videoWs);
+                try {
+                    videoWs.close(1000, "Primary session closed");
+                } catch {
+                    // Ignore
+                }
+            }
+        }
+
+        if (user && user.userID === this.activeScreenShareUserId) {
+            console.log("Active sharer disconnected:", user.userID);
+            this.clearActiveScreenShare();
+
+            const userIdBytes = textEncoder.encode(user.userID);
+            const stopMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+            stopMsg.set(userIdBytes);
+            stopMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_STOP;
+
+            this.sessions.forEach((ws) => {
+                if (ws !== session) {
+                    this.safeSend(ws, stopMsg);
+                }
+            });
+        }
+
+        this.sessions.delete(session);
+        this.users.delete(session);
+        this.audioCapabilities.delete(session);
+        this.videoCapabilities.delete(session);
+
+        this.renegotiateAudioConfig("peer-left");
+        this.renegotiateVideoConfig("peer-left");
+        this.broadcastUserList();
     }
 
     private handleVideoMediaPacket(senderUserId: string, data: Uint8Array): void {
@@ -179,19 +399,39 @@ export class MeetingRoom extends DurableObject<unknown> {
         }
     }
 
-    private recordActiveSharer(userId: string, mode: "webcodecs" | "mse"): void {
-        if (this.activeScreenShareUserId !== userId || this.activeScreenShareMode !== mode) {
+    private recordActiveSharer(userId: string, mode: "webcodecs" | "mse", mimeType?: string): void {
+        const previousSession = this.activeScreenShareSession;
+        const changed =
+            this.activeScreenShareUserId !== userId ||
+            this.activeScreenShareMode !== mode ||
+            (mimeType !== undefined && this.activeScreenShareMimeType !== mimeType);
+
+        if (changed) {
             this.activeScreenShareUserId = userId;
             this.activeScreenShareMode = mode;
+            if (mimeType !== undefined) {
+                this.activeScreenShareMimeType = mimeType;
+            }
             if (mode === "webcodecs") {
                 this.screenShareInitSegment = null;
             }
         }
-        // Keep control session pointer fresh for keyframe requests
+
+        let currentSharerSession: WebSocket | null = null;
         for (const [ws, user] of this.users.entries()) {
             if (user.userID === userId) {
-                this.activeScreenShareSession = ws;
+                currentSharerSession = ws;
                 break;
+            }
+        }
+        this.activeScreenShareSession = currentSharerSession;
+
+        if (changed) {
+            if (previousSession && previousSession !== currentSharerSession && this.sessions.has(previousSession)) {
+                this.syncPrimaryAttachment(previousSession);
+            }
+            if (currentSharerSession) {
+                this.syncPrimaryAttachment(currentSharerSession);
             }
         }
     }
@@ -208,70 +448,17 @@ export class MeetingRoom extends DurableObject<unknown> {
         }
     }
 
-    handleSession(session: WebSocket) {
-        session.binaryType = "arraybuffer";
-        session.accept();
-        this.sessions.add(session);
-
-        session.addEventListener("message", (event) => {
-            const data = toUint8Array(event.data);
-            if (data) {
-                this.handleBinaryMessage(session, data);
-            } else if (event.data instanceof Blob) {
-                void event.data.arrayBuffer().then((buf) => {
-                    this.handleBinaryMessage(session, new Uint8Array(buf));
-                });
-            }
-        });
-
-        session.addEventListener("close", () => {
-            const user = this.users.get(session);
-            if (user) {
-                const videoWs = this.videoSessionsByUserId.get(user.userID);
-                if (videoWs) {
-                    this.videoSessionsByUserId.delete(user.userID);
-                    this.videoSessionToUserId.delete(videoWs);
-                    try {
-                        videoWs.close(1000, "Primary session closed");
-                    } catch {
-                        // Ignore
-                    }
-                }
-            }
-
-            if (user && user.userID === this.activeScreenShareUserId) {
-                console.log("Active sharer disconnected:", user.userID);
-                this.clearActiveScreenShare();
-
-                const userIdBytes = textEncoder.encode(user.userID);
-                const stopMsg = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
-                stopMsg.set(userIdBytes);
-                stopMsg[USER_ID_LENGTH] = STREAM_TYPES.SCREEN_SHARE_STOP;
-
-                this.sessions.forEach((ws) => {
-                    if (ws !== session) {
-                        this.safeSend(ws, stopMsg);
-                    }
-                });
-            }
-
-            this.sessions.delete(session);
-            this.users.delete(session);
-            this.audioCapabilities.delete(session);
-            this.videoCapabilities.delete(session);
-
-            this.renegotiateAudioConfig("peer-left");
-            this.renegotiateVideoConfig("peer-left");
-            this.broadcastUserList();
-        });
-    }
-
     private clearActiveScreenShare(): void {
+        const prevSession = this.activeScreenShareSession;
         this.activeScreenShareUserId = null;
         this.activeScreenShareMimeType = null;
         this.activeScreenShareMode = null;
         this.activeScreenShareSession = null;
         this.screenShareInitSegment = null;
+
+        if (prevSession && this.sessions.has(prevSession)) {
+            this.syncPrimaryAttachment(prevSession);
+        }
     }
 
     private forwardKeyframeRequest(requesterUserId: string, force = false): void {
@@ -304,6 +491,7 @@ export class MeetingRoom extends DurableObject<unknown> {
             const parsedCaps = parseAudioCapabilities(buffer);
             if (parsedCaps) {
                 this.audioCapabilities.set(session, parsedCaps);
+                this.syncPrimaryAttachment(session);
                 if (this.users.has(session)) {
                     this.renegotiateAudioConfig("capabilities-updated", session);
                 }
@@ -315,6 +503,7 @@ export class MeetingRoom extends DurableObject<unknown> {
             const parsedCaps = parseVideoCapabilities(buffer);
             if (parsedCaps) {
                 this.videoCapabilities.set(session, parsedCaps);
+                this.syncPrimaryAttachment(session);
                 if (this.users.has(session)) {
                     this.renegotiateVideoConfig("capabilities-updated", session);
                 }
@@ -339,6 +528,7 @@ export class MeetingRoom extends DurableObject<unknown> {
             if (!this.videoCapabilities.has(session)) {
                 this.videoCapabilities.set(session, LEGACY_VIDEO_CAPABILITIES);
             }
+            this.syncPrimaryAttachment(session);
 
             console.log("User joined", userId, username);
 
@@ -360,7 +550,6 @@ export class MeetingRoom extends DurableObject<unknown> {
                 }
 
                 if (this.activeScreenShareMode === "webcodecs") {
-                    // Request an immediate keyframe from the sharer so the late joiner renders right away
                     this.forwardKeyframeRequest(userId, true);
                 } else if (this.screenShareInitSegment) {
                     const initMsg = new Uint8Array(
@@ -380,18 +569,15 @@ export class MeetingRoom extends DurableObject<unknown> {
         }
 
         if (streamType === STREAM_TYPES.VIDEO_FRAME) {
-            this.activeScreenShareSession = session;
             this.recordActiveSharer(userId, "webcodecs");
             this.relayVideoToPeers(userId, data);
             return;
         }
 
         if (streamType === STREAM_TYPES.SCREEN_SHARE) {
-            this.activeScreenShareSession = session;
             if (this.activeScreenShareUserId !== userId || this.activeScreenShareMode !== "mse") {
                 console.log("New MSE screen share started by", userId);
-                this.activeScreenShareUserId = userId;
-                this.activeScreenShareMode = "mse";
+                this.recordActiveSharer(userId, "mse");
                 this.screenShareInitSegment = buffer;
             } else if (!this.screenShareInitSegment) {
                 this.screenShareInitSegment = buffer;
@@ -403,11 +589,9 @@ export class MeetingRoom extends DurableObject<unknown> {
         if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
             const mimeType = textDecoder.decode(buffer);
             console.log("Screen share started by", userId, "with mime", mimeType);
-            this.activeScreenShareUserId = userId;
-            this.activeScreenShareSession = session;
-            this.activeScreenShareMimeType = mimeType;
-            this.activeScreenShareMode = mimeType.startsWith("webcodecs:") ? "webcodecs" : "mse";
+            const mode = mimeType.startsWith("webcodecs:") ? "webcodecs" : "mse";
             this.screenShareInitSegment = null;
+            this.recordActiveSharer(userId, mode, mimeType);
         } else if (streamType === STREAM_TYPES.SCREEN_SHARE_STOP) {
             if (this.activeScreenShareUserId === userId) {
                 console.log("Screen share stopped by", userId);
@@ -503,7 +687,7 @@ export class MeetingRoom extends DurableObject<unknown> {
         for (const u of users) {
             userBuffers.push({
                 id: textEncoder.encode(u.userID),
-                nameBytes: textEncoder.encode(u.username)
+                nameBytes: textEncoder.encode(u.username),
             });
         }
 
