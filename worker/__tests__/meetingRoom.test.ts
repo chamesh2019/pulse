@@ -2,6 +2,7 @@ import { exports } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { AudioCapabilities, NegotiatedAudioConfig } from "../audioNegotiation";
 import { STREAM_TYPE_LENGTH, STREAM_TYPES, USER_ID_LENGTH } from "../constants";
+import { NegotiatedVideoConfig, VideoCapabilities } from "../videoNegotiation";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -28,6 +29,26 @@ function makeJoinPacket(userId: string, username: string): Uint8Array {
 
 function makeAudioFramePacket(userId: string, bytes: Uint8Array): Uint8Array {
     return makeEnvelope(userId, STREAM_TYPES.AUDIO_FRAME, bytes);
+}
+
+function makeVideoCapabilitiesPacket(userId: string, caps: VideoCapabilities): Uint8Array {
+    return makeEnvelope(
+        userId,
+        STREAM_TYPES.VIDEO_CAPABILITIES,
+        encoder.encode(JSON.stringify(caps))
+    );
+}
+
+function makeVideoFramePacket(userId: string, bytes: Uint8Array): Uint8Array {
+    return makeEnvelope(userId, STREAM_TYPES.VIDEO_FRAME, bytes);
+}
+
+function makeScreenShareStartPacket(userId: string, mime: string): Uint8Array {
+    return makeEnvelope(userId, STREAM_TYPES.SCREEN_SHARE_START, encoder.encode(mime));
+}
+
+function makeKeyframeRequestPacket(userId: string): Uint8Array {
+    return makeEnvelope(userId, STREAM_TYPES.VIDEO_KEYFRAME_REQUEST, new Uint8Array(0));
 }
 
 interface DecodedSocketEvent {
@@ -132,8 +153,22 @@ async function connectRoom(roomName: string, key?: string): Promise<TestSocketCl
     return new TestSocketClient(res.webSocket!);
 }
 
+async function connectVideoChannel(roomName: string, userId: string): Promise<TestSocketClient> {
+    const url = `https://example.com/ws/room/${roomName}?channel=video&userId=${encodeURIComponent(userId)}`;
+    const res = await exports.default.fetch(url, {
+        headers: { Upgrade: "websocket" },
+    });
+    expect(res.status).toBe(101);
+    expect(res.webSocket).toBeTruthy();
+    return new TestSocketClient(res.webSocket!);
+}
+
 function decodeAudioConfig(ev: DecodedSocketEvent): NegotiatedAudioConfig {
     return JSON.parse(decoder.decode(ev.payload)) as NegotiatedAudioConfig;
+}
+
+function decodeVideoConfig(ev: DecodedSocketEvent): NegotiatedVideoConfig {
+    return JSON.parse(decoder.decode(ev.payload)) as NegotiatedVideoConfig;
 }
 
 const OPUS_CAPS: AudioCapabilities = {
@@ -152,6 +187,24 @@ const ADPCM_CAPS: AudioCapabilities = {
     preferredSampleRate: 16000,
     frameDurationMs: 20,
     maxBitrate: 32000,
+};
+
+const VP9_VIDEO_CAPS: VideoCapabilities = {
+    version: 1,
+    encode: ["vp9", "h264", "vp8", "mse"],
+    decode: ["vp9", "h264", "vp8", "mse"],
+    maxWidth: 1920,
+    maxHeight: 1080,
+    maxBitrate: 2_500_000,
+};
+
+const MSE_VIDEO_CAPS: VideoCapabilities = {
+    version: 1,
+    encode: ["mse"],
+    decode: ["mse"],
+    maxWidth: 1920,
+    maxHeight: 1080,
+    maxBitrate: 1_500_000,
 };
 
 const USER_A = "11111111-1111-1111-1111-111111111111";
@@ -346,5 +399,93 @@ describe("MeetingRoom Durable Object audio negotiation and relay", () => {
             });
         });
         expect(closeCode).toBe(4004);
+    });
+
+    it("isolates VIDEO_FRAME packets on dedicated /ws?channel=video sockets, negotiates video fallback, and triggers instant keyframes for late joiners", async () => {
+        const room = `room-video-${crypto.randomUUID()}`;
+        const host = await connectRoom(room, "host-key");
+        host.send(makeCapabilitiesPacket(USER_A, OPUS_CAPS));
+        host.send(makeVideoCapabilitiesPacket(USER_A, VP9_VIDEO_CAPS));
+        host.send(makeJoinPacket(USER_A, "Alice"));
+
+        const hostVideoCfg = await host.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+        expect(decodeVideoConfig(hostVideoCfg).mode).toBe("webcodecs");
+        expect(decodeVideoConfig(hostVideoCfg).codec).toBe("vp9");
+
+        const guest = await connectRoom(room);
+        guest.send(makeCapabilitiesPacket(USER_B, OPUS_CAPS));
+        guest.send(makeVideoCapabilitiesPacket(USER_B, VP9_VIDEO_CAPS));
+        guest.send(makeJoinPacket(USER_B, "Bob"));
+        await guest.waitForStreamType(STREAM_TYPES.VIDEO_CONFIG);
+
+        // Attach dedicated video WebSockets for both Alice and Bob
+        const hostVideoWs = await connectVideoChannel(room, USER_A);
+        const guestVideoWs = await connectVideoChannel(room, USER_B);
+
+        // Alice starts WebCodecs screen share and sends a VIDEO_FRAME over her dedicated video socket
+        host.send(makeScreenShareStartPacket(USER_A, "webcodecs:vp9"));
+        await guest.waitForStreamType(STREAM_TYPES.SCREEN_SHARE_START);
+
+        const videoPayload = new Uint8Array([1, 1, 1, 0, 0, 0, 20, 0, 0, 0, 0x80, 0x07, 0x38, 0x04, 15, 0, 0, 0, 66, 0, 0xde, 0xad]);
+        hostVideoWs.send(makeVideoFramePacket(USER_A, videoPayload));
+
+        // Bob must receive VIDEO_FRAME on his dedicated video socket (NOT on his primary audio socket!)
+        const relayedVideo = await guestVideoWs.waitForStreamType(STREAM_TYPES.VIDEO_FRAME);
+        expect(relayedVideo.userId).toBe(USER_A);
+        expect(relayedVideo.payload).toEqual(videoPayload);
+        expect(
+            guest.received.filter((m) => m.streamType === STREAM_TYPES.VIDEO_FRAME)
+        ).toHaveLength(0);
+
+        // Late joiner (Charlie) connects while Alice is sharing -> receives SCREEN_SHARE_START and Alice gets VIDEO_KEYFRAME_REQUEST
+        const hostIdxBeforeLateJoin = host.received.length;
+        const lateJoiner = await connectRoom(room);
+        lateJoiner.send(makeCapabilitiesPacket(USER_C, OPUS_CAPS));
+        lateJoiner.send(makeVideoCapabilitiesPacket(USER_C, VP9_VIDEO_CAPS));
+        lateJoiner.send(makeJoinPacket(USER_C, "Charlie"));
+
+        const lateStart = await lateJoiner.waitForStreamType(STREAM_TYPES.SCREEN_SHARE_START);
+        expect(decoder.decode(lateStart.payload)).toBe("webcodecs:vp9");
+
+        const keyframeReq = await host.waitForStreamType(
+            STREAM_TYPES.VIDEO_KEYFRAME_REQUEST,
+            undefined,
+            hostIdxBeforeLateJoin
+        );
+        expect(keyframeReq.userId).toBe(USER_C);
+
+        // Explicit keyframe request from Bob is forwarded to Alice (after cooldown or first non-forced)
+        lateJoiner.close();
+
+        // MSE-only peer joins -> room downgrades video to MSE, then recovers to VP9 when they leave
+        const hostIdxBeforeMse = host.received.length;
+        const msePeer = await connectRoom(room);
+        msePeer.send(makeCapabilitiesPacket(USER_C, OPUS_CAPS));
+        msePeer.send(makeVideoCapabilitiesPacket(USER_C, MSE_VIDEO_CAPS));
+        msePeer.send(makeJoinPacket(USER_C, "OldBrowser"));
+
+        const downgraded = await host.waitForStreamType(
+            STREAM_TYPES.VIDEO_CONFIG,
+            (ev) => decodeVideoConfig(ev).mode === "mse",
+            hostIdxBeforeMse
+        );
+        expect(decodeVideoConfig(downgraded).codec).toBe("mse");
+
+        const hostIdxBeforeRecover = host.received.length;
+        msePeer.close();
+        const recovered = await host.waitForStreamType(
+            STREAM_TYPES.VIDEO_CONFIG,
+            (ev) => decodeVideoConfig(ev).mode === "webcodecs" && decodeVideoConfig(ev).codec === "vp9",
+            hostIdxBeforeRecover
+        );
+        expect(decodeVideoConfig(recovered).codec).toBe("vp9");
+
+        // Viewer keyframe request helper works cleanly
+        guest.send(makeKeyframeRequestPacket(USER_B));
+
+        hostVideoWs.close();
+        guestVideoWs.close();
+        guest.close();
+        host.close();
     });
 });

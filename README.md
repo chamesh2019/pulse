@@ -14,8 +14,8 @@
 - **🎙️ Compressed Low-Latency Audio**: Uses native **WebCodecs Opus** (`48 kHz`, `20 ms` VoIP frames, DTX & in-band FEC) for **~93% bandwidth reduction** vs raw PCM, with automatic fallback to pure-TypeScript **IMA-ADPCM** (`16 kHz`, **~88% reduction**) and legacy **Int16 PCM**.
 - **🤝 Dynamic Codec Negotiation**: The `MeetingRoom` Durable Object negotiates the highest common codec across connected peers, seamlessly downgrades when constrained/legacy clients join, and upgrades back when they leave.
 - **🛡️ Packet Loss & Congestion Resilience**: Per-speaker decoding and Web Audio mixing with sequence tracking, packet loss concealment (PLC) for minor gaps, adaptive jitter buffering, and WebSocket send-buffer backpressure protection.
-- **📊 Live Audio Telemetry**: Built-in settings popover displaying active codec, sample rate, frame duration, live TX/RX kbps, estimated bandwidth savings vs PCM, and packet-loss counters.
-- **🖥️ Screen Sharing & Ephemeral Chat**: Live MediaSource screen sharing and text/image room chat with no persistent media storage.
+- **🖥️ Low-Latency WebCodecs Screen Sharing**: Hardware-accelerated **WebCodecs (`VideoEncoder` / `VideoDecoder`)** with room-level codec negotiation (`VP9` → `H.264` → `VP8` → `AV1` → tuned `MSE` fallback), static-frame skipping, on-demand keyframes for instant late joiners, selectable quality presets (`Text / Code`, `Balanced`, `Smooth`, `Low BW`), and an isolated `/ws?channel=video` WebSocket so video never stalls audio.
+- **📊 Live Media Telemetry**: Built-in settings popover displaying active audio/video codecs, quality presets, live TX/RX kbps, estimated audio savings vs PCM, static frames skipped, and packet-loss counters.
 
 ## 🛠️ Technology Stack
 
@@ -27,6 +27,9 @@
   - **Universal Fallback**: Pure-TypeScript self-contained 4-bit **IMA-ADPCM** (`16 kHz` wideband speech)
   - **Legacy Fallback**: Int16 PCM (framed `AUDIO_FRAME` and legacy unframed `AUDIO`)
 - **Audio Playback**: Per-speaker Web Audio API mixer (`AudioContext` + adaptive jitter buffer + PLC)
+- **Screen Sharing**:
+  - **Primary**: Native WebCodecs (`VideoEncoder` / `VideoDecoder`, `latencyMode: "realtime"`, `<canvas>` rAF rendering) with static-frame skipping (`64×36` thumbnail diff), on-demand keyframes, and dedicated `/ws?channel=video` isolation
+  - **Fallback**: Tuned `MediaRecorder` (`150 ms` timeslice, bitrate/FPS cap) + `MediaSource` with automatic buffer eviction
 - **Testing**: Vitest (frontend audio modules) + `@cloudflare/vitest-plugin` (`workerd` Durable Object integration tests)
 
 ## 🏗️ Architecture & Audio Protocol
@@ -67,8 +70,10 @@ All WebSocket messages share a `37-byte` outer envelope: `[UserId (36B UTF-8 UUI
   [12..13] sampleCount (uint16 LE, e.g. 960 or 320)
   [14..]   encoded audio payload
   ```
-- `STREAM_TYPES.AUDIO_CAPABILITIES (10)`: Client → Room JSON describing supported `encode[]` / `decode[]` codecs, frame duration, and max bitrate (consumed by `MeetingRoom`, not relayed to peers).
-- `STREAM_TYPES.AUDIO_CONFIG (11)`: Room → Client JSON broadcasting the negotiated room codec, `commonDecodeCodecs`, sample rate, bitrate, frame duration, and `useLegacyPcm`.
+- `STREAM_TYPES.AUDIO_CAPABILITIES (10)` / `AUDIO_CONFIG (11)`: Audio capability announcement and room-negotiated audio configuration JSON.
+- `STREAM_TYPES.VIDEO_FRAME (12)`: Self-describing `20-byte` header + optional codec description (`avcC`/`vpcC` on keyframes) + WebCodecs `EncodedVideoChunk` bytes (relayed over the dedicated `/ws/room/<roomId>?channel=video&userId=<uuid>` socket when open).
+- `STREAM_TYPES.VIDEO_CAPABILITIES (13)` / `VIDEO_CONFIG (14)`: Video codec capability announcement and room-negotiated video mode/codec JSON (`vp9` → `h264` → `vp8` → `av1` → `mse`).
+- `STREAM_TYPES.VIDEO_KEYFRAME_REQUEST (15)`: PLI-style on-demand keyframe request forwarded to the active sharer when a late joiner enters or a viewer recovers from packet loss.
 
 ## 📂 Project Structure
 
@@ -91,22 +96,16 @@ pulse/
 │   └── useScreenShare.ts             # Screen share capture
 ├── modules/
 │   ├── protocol.ts                   # Binary packet encoders & parsers
-│   └── audio/
-│       ├── adpcm.ts                  # Pure-TS self-contained 4-bit IMA-ADPCM codec
-│       ├── capabilities.ts           # WebCodecs capability probing & fallback helpers
-│       ├── codecs.ts                 # Unified Opus / IMA-ADPCM / PCM encoder & decoder adapters
-│       ├── framing.ts                # 14-byte audio frame serialization & sequence math
-│       ├── receiver.ts               # Per-speaker receiver, PLC & Web Audio sink
-│       ├── resampler.ts              # Float32 resampling, Int16 conversion & RMS
-│       ├── types.ts                  # Audio protocol & telemetry types
-│       └── __tests__/                # Frontend Vitest suites (framing, codecs, receiver/PLC)
+│   ├── audio/                        # Opus / IMA-ADPCM / PCM framing, codecs, receiver & tests
+│   └── video/                        # WebCodecs screen-share framing, static-frame differ, encoder, receiver & tests
 ├── public/
 │   └── audio-processor.js            # AudioWorklet capture processor (20 ms Float32 frames)
 ├── worker/
 │   ├── index.ts                      # Unified Worker entry (/ws -> DO, rest -> vinext)
 │   ├── wsEntry.ts                    # /ws router & MeetingRoom export
-│   ├── meetingRoom.ts                # Durable Object room relay & codec negotiation
-│   ├── audioNegotiation.ts           # Room codec intersection & fallback negotiation
+│   ├── meetingRoom.ts                # Durable Object room relay, dual-channel video isolation & codec negotiation
+│   ├── audioNegotiation.ts           # Room audio codec intersection & fallback negotiation
+│   ├── videoNegotiation.ts           # Room video codec intersection & fallback negotiation
 │   ├── constants.ts                  # Worker stream type constants
 │   └── __tests__/                    # Vitest + Cloudflare runtime DO integration tests
 ├── vitest.config.mts                 # Frontend test config
