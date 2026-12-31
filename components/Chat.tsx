@@ -1,5 +1,4 @@
 import { useState, useRef, useEffect } from "react";
-import { User, createChatTextMessage, createChatImageMessage } from "@/modules/protocol";
 
 export type ChatMessage = {
     senderId: string;
@@ -87,11 +86,12 @@ export default function Chat({ className, messages, onSendMessage, onSendImage }
                                 <p className="whitespace-pre-wrap break-words">{msg.text}</p>
                             )}
                             {msg.subType === 'IMAGE' && msg.imageUrl && (
+                                /* eslint-disable-next-line @next/next/no-img-element -- ephemeral client-side blob: URLs cannot use next/image */
                                 <img
                                     src={msg.imageUrl}
                                     alt="Shared image"
                                     className="rounded-lg max-w-full cursor-pointer hover:opacity-90 transition-opacity"
-                                    onClick={() => window.open(msg.imageUrl, '_blank')}
+                                    onClick={() => window.open(msg.imageUrl, '_blank', 'noopener,noreferrer')}
                                 />
                             )}
                         </div>
@@ -115,7 +115,7 @@ export default function Chat({ className, messages, onSendMessage, onSendImage }
                         type="file"
                         ref={fileInputRef}
                         onChange={handleFileSelect}
-                        accept="image/*"
+                        accept="image/png,image/jpeg,image/gif,image/webp,image/avif,image/bmp"
                         className="hidden"
                     />
 

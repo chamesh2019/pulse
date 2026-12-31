@@ -18,5 +18,7 @@ export const STREAM_TYPES = {
 
 export const USER_ID_LENGTH = 36;
 export const STREAM_TYPE_LENGTH = 1;
+export const MAX_USERNAME_BYTES = 128;
+export const MAX_USER_LIST_ENTRIES = 255;
 export const AUDIO_PROTOCOL_VERSION = 1;
 export const VIDEO_PROTOCOL_VERSION = 1;

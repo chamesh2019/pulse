@@ -60,3 +60,5 @@ export const VIDEO_RECOVERY_DRAIN_BYTES = 128 * 1024;
 
 export const USER_ID_LENGTH = 36;
 export const STREAM_TYPE_LENGTH = 1;
+export const MAX_USERNAME_BYTES = 128;
+export const MAX_USER_LIST_ENTRIES = 255;
