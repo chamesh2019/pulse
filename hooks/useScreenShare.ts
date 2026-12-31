@@ -545,12 +545,20 @@ export function useScreenShare({
                 const abortController = new AbortController();
                 captureAbortRef.current = abortController;
 
-                if (!diffCanvasRef.current && typeof document !== 'undefined') {
-                    const c = document.createElement('canvas');
-                    c.width = THUMBNAIL_WIDTH;
-                    c.height = THUMBNAIL_HEIGHT;
-                    diffCanvasRef.current = c;
-                    diffCtxRef.current = c.getContext('2d', { willReadFrequently: true });
+                if (typeof document !== 'undefined') {
+                    if (!diffCanvasRef.current) {
+                        const c = document.createElement('canvas');
+                        c.width = THUMBNAIL_WIDTH;
+                        c.height = THUMBNAIL_HEIGHT;
+                        diffCanvasRef.current = c;
+                        diffCtxRef.current = c.getContext('2d', { willReadFrequently: true });
+                    } else if (
+                        diffCanvasRef.current.width !== THUMBNAIL_WIDTH ||
+                        diffCanvasRef.current.height !== THUMBNAIL_HEIGHT
+                    ) {
+                        diffCanvasRef.current.width = THUMBNAIL_WIDTH;
+                        diffCanvasRef.current.height = THUMBNAIL_HEIGHT;
+                    }
                 }
 
                 const encoder = new WebCodecsVideoEncoder({
@@ -714,6 +722,36 @@ export function useScreenShare({
                     const processor = new TrackProcessor({ track: videoTrack });
                     const reader = processor.readable.getReader();
 
+                    let deferredFrame: VideoFrame | null = null;
+                    let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+
+                    const clearDeferred = () => {
+                        if (deferredTimer !== null) {
+                            clearTimeout(deferredTimer);
+                            deferredTimer = null;
+                        }
+                        if (deferredFrame) {
+                            deferredFrame.close();
+                            deferredFrame = null;
+                        }
+                    };
+
+                    const flushDeferred = () => {
+                        deferredTimer = null;
+                        const frame = deferredFrame;
+                        deferredFrame = null;
+                        if (!frame) return;
+                        if (abortController.signal.aborted) {
+                            frame.close();
+                            return;
+                        }
+                        const nowMs = performance.now();
+                        lastCapturedAtMs = nowMs;
+                        processFrame(frame, nowMs);
+                    };
+
+                    abortController.signal.addEventListener('abort', clearDeferred);
+
                     const pump = async () => {
                         try {
                             while (!abortController.signal.aborted) {
@@ -723,14 +761,30 @@ export function useScreenShare({
                                 const nowMs = performance.now();
                                 const minIntervalMs =
                                     1000 / VIDEO_QUALITY_PROFILES[qualityRef.current].maxFps;
+                                const elapsedMs = nowMs - lastCapturedAtMs;
 
                                 if (
                                     !encoder.hasPendingKeyframe &&
-                                    nowMs - lastCapturedAtMs < minIntervalMs * 0.85
+                                    elapsedMs < minIntervalMs * 0.85
                                 ) {
-                                    frame.close();
+                                    // Coalesce onto a single trailing-edge slot so the final settled
+                                    // frame of a click, keystroke, or scroll is never lost on
+                                    // damage-driven desktop capture.
+                                    if (deferredFrame) {
+                                        deferredFrame.close();
+                                    }
+                                    deferredFrame = frame;
+                                    if (deferredTimer === null) {
+                                        const waitMs = Math.max(
+                                            4,
+                                            Math.ceil(minIntervalMs - elapsedMs)
+                                        );
+                                        deferredTimer = setTimeout(flushDeferred, waitMs);
+                                    }
                                     continue;
                                 }
+
+                                clearDeferred();
                                 lastCapturedAtMs = nowMs;
                                 processFrame(frame, nowMs);
                             }
@@ -739,6 +793,7 @@ export function useScreenShare({
                                 console.warn('Video capture pump stopped:', err);
                             }
                         } finally {
+                            clearDeferred();
                             reader.cancel().catch(() => {});
                         }
                     };
