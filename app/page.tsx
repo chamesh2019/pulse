@@ -90,11 +90,12 @@ export default function Home() {
   const handleHost = (e: FormEvent) => {
     e.preventDefault();
     const cleanedName = hostUsername.trim();
-    if (!cleanedName || !generatedId) return;
+    if (!cleanedName || !generatedId || !generatedKey) return;
 
     localStorage.setItem('username', cleanedName);
     try {
       sessionStorage.setItem(`pulse:enteredFromHome:${generatedId}`, '1');
+      sessionStorage.setItem(`pulse:hostKey:${generatedId}`, generatedKey);
     } catch {
       // Ignore storage errors
     }
