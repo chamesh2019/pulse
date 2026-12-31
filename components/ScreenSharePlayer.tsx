@@ -7,11 +7,13 @@ type FrameInputFn = (frame: VideoFrame) => void;
 const TARGET_LATENCY = 0.2; // Tuned MSE fallback buffer target (down from 0.5s)
 const MAX_SPEED = 1.5;
 const MIN_SPEED = 0.85;
-const BUFFER_RETENTION_SEC = 2.0;
+const MAX_BUFFER_HISTORY_SEC = 30.0; // Only prune once >30s buffered behind playhead
+const BUFFER_RETENTION_SEC = 15.0; // Keep >=15s behind playhead so active WebM GOP is never deleted
 
 export default function ScreenSharePlayer({
     mode = "webcodecs",
     inputRef,
+    pendingChunksRef,
     frameInputRef,
     clearCanvasRef,
     mimeType = 'video/webm; codecs="vp9"',
@@ -19,6 +21,7 @@ export default function ScreenSharePlayer({
 }: {
     mode?: VideoTransportMode;
     inputRef: React.MutableRefObject<MseInputFn | null>;
+    pendingChunksRef?: React.MutableRefObject<Uint8Array[]>;
     frameInputRef?: React.MutableRefObject<FrameInputFn | null>;
     clearCanvasRef?: React.MutableRefObject<(() => void) | null>;
     mimeType?: string;
@@ -122,11 +125,43 @@ export default function ScreenSharePlayer({
         mediaSourceRef.current = mediaSource;
         video.src = objectUrl;
 
+        let lastPrunedTarget = -1;
+
         const adjustPlaybackSpeed = () => {
             if (!video || video.buffered.length === 0) return;
 
-            const bufferedEnd = video.buffered.end(video.buffered.length - 1);
+            const rangeCount = video.buffered.length;
+            const bufferedStart = video.buffered.start(0);
+            const bufferedEnd = video.buffered.end(rangeCount - 1);
+
+            // Recover immediately if playback fell before buffered start or into a mid-stream gap
+            let insideBufferedRange = false;
+            let nextRangeStart: number | null = null;
+            for (let i = 0; i < rangeCount; i++) {
+                const rStart = video.buffered.start(i);
+                const rEnd = video.buffered.end(i);
+                if (video.currentTime >= rStart - 0.05 && video.currentTime <= rEnd - 0.02) {
+                    insideBufferedRange = true;
+                    break;
+                }
+                if (rStart > video.currentTime && nextRangeStart === null) {
+                    nextRangeStart = rStart;
+                }
+            }
+
+            if (video.currentTime < bufferedStart) {
+                video.currentTime = Math.min(bufferedEnd, bufferedStart + 0.05);
+            } else if (!insideBufferedRange && nextRangeStart !== null) {
+                video.currentTime = Math.min(bufferedEnd, nextRangeStart + 0.05);
+            }
+
             const latency = bufferedEnd - video.currentTime;
+
+            // Jump directly to live edge if latency ever drifts far behind (e.g. tab backgrounded)
+            if (latency > 2.5) {
+                const latestStart = video.buffered.start(rangeCount - 1);
+                video.currentTime = Math.max(latestStart, bufferedEnd - TARGET_LATENCY);
+            }
 
             let targetRate = 1.0;
             if (latency < TARGET_LATENCY / 2) {
@@ -142,7 +177,7 @@ export default function ScreenSharePlayer({
                 video.playbackRate = targetRate;
             }
 
-            if (video.paused && latency > TARGET_LATENCY) {
+            if (video.paused && latency > 0.05) {
                 video.play().catch(() => {});
             }
         };
@@ -162,11 +197,17 @@ export default function ScreenSharePlayer({
                 return;
             }
 
-            // Evict old buffered segments to prevent QuotaExceededError on long screen shares
+            // Safely prune old history only after >30s behind playhead, avoiding active WebM GOP deletion
+            // and guarding against repeated prune loops when keyframes span a wide interval.
             if (sb.buffered.length > 0) {
                 const start = sb.buffered.start(0);
                 const pruneEnd = video.currentTime - BUFFER_RETENTION_SEC;
-                if (pruneEnd > start + 1.0) {
+                if (
+                    video.currentTime - start > MAX_BUFFER_HISTORY_SEC &&
+                    pruneEnd > start + 2.0 &&
+                    pruneEnd > lastPrunedTarget + 2.0
+                ) {
+                    lastPrunedTarget = pruneEnd;
                     try {
                         sb.remove(start, pruneEnd);
                         return;
@@ -188,7 +229,23 @@ export default function ScreenSharePlayer({
                 isAppendingRef.current = true;
                 sb.appendBuffer(chunk.slice().buffer);
             } catch (err) {
-                console.error("MSE appendBuffer failed:", err);
+                if (
+                    err instanceof DOMException &&
+                    err.name === "QuotaExceededError" &&
+                    sb.buffered.length > 0
+                ) {
+                    // Re-queue chunk and trim older data on quota pressure
+                    queue.unshift(chunk);
+                    const start = sb.buffered.start(0);
+                    const safeEnd = Math.max(start, video.currentTime - 5.0);
+                    if (safeEnd > start) {
+                        try {
+                            sb.remove(start, safeEnd);
+                        } catch {}
+                    }
+                } else {
+                    console.error("MSE appendBuffer failed:", err);
+                }
             } finally {
                 isAppendingRef.current = false;
             }
@@ -212,6 +269,12 @@ export default function ScreenSharePlayer({
         };
 
         mediaSource.addEventListener("sourceopen", onSourceOpen);
+
+        // Drain any MSE chunks (including the EBML init segment) buffered before mount
+        if (pendingChunksRef && pendingChunksRef.current.length > 0) {
+            queue.push(...pendingChunksRef.current);
+            pendingChunksRef.current.length = 0;
+        }
 
         inputRef.current = (data: Uint8Array) => {
             queue.push(data);
@@ -238,7 +301,7 @@ export default function ScreenSharePlayer({
             mediaSourceRef.current = null;
             queue.length = 0;
         };
-    }, [mode, mimeType, inputRef]);
+    }, [mode, mimeType, inputRef, pendingChunksRef]);
 
     const badgeCodec =
         videoStats?.mode === "webcodecs"

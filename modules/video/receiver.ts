@@ -37,6 +37,7 @@ export interface WebCodecsVideoReceiverOptions {
 }
 
 const MAX_CONSECUTIVE_DECODE_ERRORS = 3;
+const MAX_DECODER_QUEUE_SIZE = 8;
 
 function descriptionsEqual(a: Uint8Array | null, b: Uint8Array | null): boolean {
     if (a === b) return true;
@@ -255,6 +256,12 @@ export class WebCodecsVideoReceiver {
 
         if (isKeyframe) {
             this.awaitingKeyframe = false;
+        } else if (this.decoder && this.decoder.decodeQueueSize > MAX_DECODER_QUEUE_SIZE) {
+            // Backpressure guard: prevent GPU decoder pool exhaustion on slow receivers
+            this.awaitingKeyframe = true;
+            this.droppedAwaitingKeyframeFrames++;
+            this.triggerKeyframeRequest();
+            return;
         }
 
         this.rxFrames++;

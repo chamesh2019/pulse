@@ -322,28 +322,35 @@ export function useMeetingSocket({
         return true;
     }, []);
 
-    const sendVideoMessage = useCallback((data: Uint8Array, isKeyframe = false): boolean => {
-        // Prefer dedicated video channel so video bursts never stall audio
-        const dedicated = videoSocketRef.current;
-        const target =
-            dedicated && dedicated.readyState === WebSocket.OPEN
-                ? dedicated
-                : socketRef.current;
+    const sendVideoMessage = useCallback(
+        (data: Uint8Array, isKeyframe = false, reliable = false): boolean => {
+            // Prefer dedicated video channel so video bursts never stall audio
+            const dedicated = videoSocketRef.current;
+            const target =
+                dedicated && dedicated.readyState === WebSocket.OPEN
+                    ? dedicated
+                    : socketRef.current;
 
-        if (!target || target.readyState !== WebSocket.OPEN) {
-            return false;
-        }
+            if (!target || target.readyState !== WebSocket.OPEN) {
+                return false;
+            }
 
-        const limit = isKeyframe
-            ? MAX_VIDEO_KEYFRAME_BUFFERED_BYTES
-            : MAX_VIDEO_DELTA_BUFFERED_BYTES;
-        if (target.bufferedAmount > limit) {
-            return false;
-        }
+            // Continuous MSE WebM streams corrupt permanently if mid-stream chunks are dropped,
+            // so reliable mode uses a high safety ceiling instead of the frame-drop thresholds.
+            const limit = reliable
+                ? 4 * 1024 * 1024
+                : isKeyframe
+                  ? MAX_VIDEO_KEYFRAME_BUFFERED_BYTES
+                  : MAX_VIDEO_DELTA_BUFFERED_BYTES;
+            if (target.bufferedAmount > limit) {
+                return false;
+            }
 
-        target.send(data);
-        return true;
-    }, []);
+            target.send(data);
+            return true;
+        },
+        []
+    );
 
     const sendAudioCapabilities = useCallback(
         (capabilities: AudioCapabilities) => {
@@ -372,6 +379,18 @@ export function useMeetingSocket({
         }
     }, [userId]);
 
+    const getVideoBufferedAmount = useCallback((): number => {
+        const dedicated = videoSocketRef.current;
+        const target =
+            dedicated && dedicated.readyState === WebSocket.OPEN
+                ? dedicated
+                : socketRef.current;
+        if (!target || target.readyState !== WebSocket.OPEN) {
+            return 0;
+        }
+        return target.bufferedAmount;
+    }, []);
+
     return {
         isConnected,
         isVideoChannelConnected,
@@ -379,6 +398,7 @@ export function useMeetingSocket({
         sendMessage,
         sendAudioMessage,
         sendVideoMessage,
+        getVideoBufferedAmount,
         sendAudioCapabilities,
         sendVideoCapabilities,
         sendVideoKeyframeRequest,

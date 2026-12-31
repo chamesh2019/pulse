@@ -42,7 +42,7 @@ export function buildVideoEncoderConfig(
         framerate: options.framerate,
         latencyMode: 'realtime',
         bitrateMode: 'variable',
-        hardwareAcceleration: options.hardwareAcceleration ?? 'prefer-hardware',
+        hardwareAcceleration: options.hardwareAcceleration ?? 'no-preference',
     };
 
     if (codec === 'h264' && options.h264AnnexB) {

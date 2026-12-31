@@ -48,6 +48,8 @@ function createMockVideoWebCodecsEnv(options?: {
     const supportAnnexB = options?.supportAnnexB ?? true;
     const configuredEncoderConfigs: VideoEncoderConfig[] = [];
     const configuredDecoderConfigs: VideoDecoderConfig[] = [];
+    let encoderResetCount = 0;
+    let mockDecoderQueueSize = 0;
     let decodedFramesCreated = 0;
     let decodedFramesClosed = 0;
 
@@ -133,6 +135,11 @@ function createMockVideoWebCodecsEnv(options?: {
             this.state = 'configured';
         }
 
+        reset() {
+            encoderResetCount++;
+            this.state = 'unconfigured';
+        }
+
         encode(frame: VideoFrame, opts?: VideoEncoderEncodeOptions) {
             if (this.state !== 'configured') {
                 this.errorCb(new DOMException('Encoder not configured'));
@@ -166,6 +173,9 @@ function createMockVideoWebCodecsEnv(options?: {
 
     class MockVideoDecoder {
         state: CodecState = 'unconfigured';
+        get decodeQueueSize(): number {
+            return mockDecoderQueueSize;
+        }
         private readonly outputCb: VideoFrameOutputCallback;
         private readonly errorCb: WebCodecsErrorCallback;
         private width = 1280;
@@ -215,6 +225,10 @@ function createMockVideoWebCodecsEnv(options?: {
         MockVideoFrame,
         configuredEncoderConfigs,
         configuredDecoderConfigs,
+        getEncoderResetCount: () => encoderResetCount,
+        setDecoderQueueSize: (size: number) => {
+            mockDecoderQueueSize = size;
+        },
         getFrameCounts: () => ({ created: decodedFramesCreated, closed: decodedFramesClosed }),
     };
 }
@@ -343,8 +357,91 @@ describe('WebCodecs video capabilities, encoder, and receiver', () => {
         expect(emitted[3].width).toBe(1280);
         expect(emitted[3].height).toBe(720);
         expect((emitted[3].flags & VIDEO_FRAME_FLAGS.KEYFRAME) !== 0).toBe(true);
+        expect(mock.getEncoderResetCount()).toBe(1);
 
         encoder.close();
+    });
+
+    it('normalizes large system-uptime timestamps to monotonic 0-based ms and handles decoder queue backpressure', () => {
+        const mock = createMockVideoWebCodecsEnv();
+        const emitted: VideoFramePacket[] = [];
+
+        const encoder = new WebCodecsVideoEncoder({
+            codec: 'vp9',
+            profile: VIDEO_QUALITY_PROFILES.balance,
+            env: mock.env,
+            onEncoded: (p) => emitted.push(p),
+            onError: (e) => {
+                throw e;
+            },
+        });
+
+        // Simulate a system uptime > 49.7 days (which would wrap a raw uint32 ms timestamp)
+        const baseUptimeUs = 5_000_000_000_000;
+        encoder.encodeFrame(
+            new mock.MockVideoFrame(1920, 1080, baseUptimeUs) as unknown as VideoFrame,
+            1000
+        );
+        encoder.encodeFrame(
+            new mock.MockVideoFrame(1920, 1080, baseUptimeUs + 66_000) as unknown as VideoFrame,
+            1066
+        );
+        // Even if a slightly earlier timestamp sneaks in, wire timestamp stays strictly monotonic
+        encoder.encodeFrame(
+            new mock.MockVideoFrame(1920, 1080, baseUptimeUs + 50_000) as unknown as VideoFrame,
+            1132
+        );
+
+        expect(emitted.map((f) => f.timestampMs)).toEqual([0, 66, 67]);
+        expect(mock.configuredEncoderConfigs[0]?.hardwareAcceleration).toBe('no-preference');
+        encoder.close();
+
+        // Decoder queue backpressure guard drops deltas and requests a recovery keyframe
+        const rendered: VideoFrame[] = [];
+        const onRequestKeyframe = vi.fn();
+        let clockMs = 1000;
+        const receiver = new WebCodecsVideoReceiver({
+            sink: {
+                onFrame: (f) => {
+                    rendered.push(f);
+                    f.close();
+                },
+            },
+            onRequestKeyframe,
+            keyframeRequestCooldownMs: 1000,
+            now: () => clockMs,
+            env: mock.env,
+        });
+
+        const makePacket = (seq: number, key: boolean): VideoFramePacket => ({
+            version: VIDEO_PROTOCOL_VERSION,
+            codecId: VIDEO_CODEC_IDS.VP9,
+            flags: key ? VIDEO_FRAME_FLAGS.KEYFRAME : VIDEO_FRAME_FLAGS.NONE,
+            sequence: seq,
+            timestampMs: seq * 66,
+            width: 1920,
+            height: 1080,
+            frameRate: 15,
+            durationMs: 66,
+            description: null,
+            payload: new Uint8Array([1, 2, 3, 4]),
+        });
+
+        receiver.receiveFrame(makePacket(0, true));
+        expect(rendered.length).toBe(1);
+
+        // Simulate slow GPU decoder backlog (> 8 queued chunks)
+        mock.setDecoderQueueSize(10);
+        receiver.receiveFrame(makePacket(1, false));
+        expect(rendered.length).toBe(1);
+        expect(onRequestKeyframe).toHaveBeenCalledTimes(1);
+
+        // Queue drains and recovery keyframe resumes decoding
+        mock.setDecoderQueueSize(0);
+        clockMs += 1500;
+        receiver.receiveFrame(makePacket(2, true));
+        expect(rendered.length).toBe(2);
+        receiver.close();
     });
 
     it('gates delta frames until keyframe, handles packet loss with throttled keyframe requests, and triggers codec fallback on repeated decode errors', () => {
