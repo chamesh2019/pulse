@@ -2,8 +2,8 @@
 
 export const runtime = 'edge';
 
-import { useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
-import { useParams } from "next/navigation";
+import { Suspense, useState, useEffect, useRef, useCallback, useMemo, useSyncExternalStore } from "react";
+import { useParams, useSearchParams } from "next/navigation";
 import dynamic from 'next/dynamic';
 import { v4 as uuidv4 } from 'uuid';
 import { useMeetingSocket } from "@/hooks/useMeetingSocket";
@@ -54,26 +54,51 @@ function useIsHydrated(): boolean {
     );
 }
 
+const LOADING_FALLBACK = (
+    <main className="h-screen w-full bg-black text-white flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+    </main>
+);
+
 export default function MeetingViewer() {
     const isHydrated = useIsHydrated();
     if (!isHydrated) {
-        return (
-            <main className="h-screen w-full bg-black text-white flex items-center justify-center">
-                <div className="w-8 h-8 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
-            </main>
-        );
+        return LOADING_FALLBACK;
     }
-    return <MeetingRoomClient />;
+    return (
+        <Suspense fallback={LOADING_FALLBACK}>
+            <MeetingRoomClient />
+        </Suspense>
+    );
 }
 
 function MeetingRoomClient() {
     const params = useParams();
+    const searchParams = useSearchParams();
     const roomId = Array.isArray(params?.mid) ? params.mid[0] : (params?.mid ?? '');
+    const urlHostKey = searchParams.get('key');
 
-    const [hostKey] = useState<string | null>(() => {
+    // Capture hostKey from Next/vinext router searchParams (already populated during client transitions
+    // before window.history.pushState runs) or tab-scoped sessionStorage (set by Home or prior load).
+    const [persistedHostKey] = useState<string | null>(() => {
         if (typeof window === 'undefined') return null;
-        return new URLSearchParams(window.location.search).get('key');
+        const fromUrl = urlHostKey ?? new URLSearchParams(window.location.search).get('key');
+        if (fromUrl) {
+            try {
+                sessionStorage.setItem(`pulse:hostKey:${roomId}`, fromUrl);
+            } catch {
+                // Ignore storage errors
+            }
+            return fromUrl;
+        }
+        try {
+            return sessionStorage.getItem(`pulse:hostKey:${roomId}`);
+        } catch {
+            return null;
+        }
     });
+
+    const hostKey = persistedHostKey ?? urlHostKey;
 
     const [currentUserId] = useState<string>(() => {
         if (typeof window !== 'undefined') {
@@ -99,8 +124,7 @@ function MeetingRoomClient() {
         const storedName = (localStorage.getItem('username') ?? '').trim();
         if (!storedName) return false;
 
-        const hasHostKey = Boolean(new URLSearchParams(window.location.search).get('key'));
-        if (hasHostKey) return true;
+        if (persistedHostKey) return true;
 
         try {
             const handoffKey = `pulse:enteredFromHome:${roomId}`;
@@ -163,16 +187,23 @@ function MeetingRoomClient() {
             : panelShowsChat;
     }, [sharingUserId, sidePanelMode, mobileDrawerOpen]);
 
-    // Strip ?key=... from the visible browser URL bar so copying the address bar never leaks the host key
+    // Persist host key to tab-scoped sessionStorage and strip ?key=... from the visible browser URL bar
+    // only after the key is safely captured in state so copying the address bar never leaks the host key.
     useEffect(() => {
-        if (typeof window === 'undefined') return;
+        if (typeof window === 'undefined' || !hostKey) return;
+        try {
+            sessionStorage.setItem(`pulse:hostKey:${roomId}`, hostKey);
+        } catch {
+            // Ignore storage errors
+        }
+        if (!persistedHostKey) return;
         const url = new URL(window.location.href);
         if (url.searchParams.has('key')) {
             url.searchParams.delete('key');
             const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
             window.history.replaceState(null, '', cleanUrl);
         }
-    }, []);
+    }, [hostKey, persistedHostKey, roomId]);
 
     const pushToast = useCallback((message: string, tone: ToastItem['tone'] = 'info') => {
         const id = ++toastIdRef.current;
