@@ -13,6 +13,15 @@ import {
     AudioFramePacket,
     NegotiatedAudioConfig,
 } from '@/modules/audio/types';
+import {
+    decodeVideoFramePayload,
+    encodeVideoFramePayload,
+} from '@/modules/video/framing';
+import {
+    NegotiatedVideoConfig,
+    VideoCapabilities,
+    VideoFramePacket,
+} from '@/modules/video/types';
 
 export type User = {
     name: string;
@@ -29,6 +38,10 @@ export type ParsedMessage =
     | { type: 'SCREEN_SHARE'; userId: string; buffer: Uint8Array }
     | { type: 'SCREEN_SHARE_STOP'; userId: string }
     | { type: 'SCREEN_SHARE_START'; userId: string; mimeType: string }
+    | { type: 'VIDEO_FRAME'; userId: string; frame: VideoFramePacket; rawByteLength: number }
+    | { type: 'VIDEO_CAPABILITIES'; userId: string; capabilities: VideoCapabilities }
+    | { type: 'VIDEO_CONFIG'; config: NegotiatedVideoConfig }
+    | { type: 'VIDEO_KEYFRAME_REQUEST'; userId: string }
     | { type: 'CHAT'; userId: string; subType: 'TEXT'; text: string; timestamp: number }
     | { type: 'CHAT'; userId: string; subType: 'IMAGE'; image: Uint8Array; timestamp: number }
     | { type: 'UNKNOWN'; userId: string };
@@ -110,6 +123,52 @@ export function createAudioConfigMessage(config: NegotiatedAudioConfig): Uint8Ar
     buffer[USER_ID_LENGTH] = STREAM_TYPES.AUDIO_CONFIG;
     buffer.set(jsonBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
 
+    return buffer;
+}
+
+export function createVideoFrameMessage(userId: string, frame: VideoFramePacket): Uint8Array {
+    const userIdBytes = encoder.encode(userId);
+    const framePayload = encodeVideoFramePayload(frame);
+
+    // Packet: [UserId (36)] + [StreamType.VIDEO_FRAME (1)] + [VideoFrameHeader (20)] + [Desc?] + [EncodedChunk]
+    const buffer = new Uint8Array(
+        USER_ID_LENGTH + STREAM_TYPE_LENGTH + framePayload.byteLength
+    );
+
+    buffer.set(userIdBytes);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.VIDEO_FRAME;
+    buffer.set(framePayload, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+
+    return buffer;
+}
+
+export function createVideoCapabilitiesMessage(
+    userId: string,
+    capabilities: VideoCapabilities
+): Uint8Array {
+    const userIdBytes = encoder.encode(userId);
+    const jsonBytes = encoder.encode(JSON.stringify(capabilities));
+
+    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + jsonBytes.byteLength);
+    buffer.set(userIdBytes);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.VIDEO_CAPABILITIES;
+    buffer.set(jsonBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+    return buffer;
+}
+
+export function createVideoConfigMessage(config: NegotiatedVideoConfig): Uint8Array {
+    const jsonBytes = encoder.encode(JSON.stringify(config));
+    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH + jsonBytes.byteLength);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.VIDEO_CONFIG;
+    buffer.set(jsonBytes, USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+    return buffer;
+}
+
+export function createVideoKeyframeRequestMessage(userId: string): Uint8Array {
+    const userIdBytes = encoder.encode(userId);
+    const buffer = new Uint8Array(USER_ID_LENGTH + STREAM_TYPE_LENGTH);
+    buffer.set(userIdBytes);
+    buffer[USER_ID_LENGTH] = STREAM_TYPES.VIDEO_KEYFRAME_REQUEST;
     return buffer;
 }
 
@@ -266,6 +325,43 @@ export function parseMessage(data: ArrayBuffer): ParsedMessage {
     } else if (streamType === STREAM_TYPES.SCREEN_SHARE_START) {
         const mimeType = decoder.decode(payload);
         return { type: 'SCREEN_SHARE_START', userId, mimeType };
+    } else if (streamType === STREAM_TYPES.VIDEO_FRAME) {
+        const frame = decodeVideoFramePayload(payload);
+        if (!frame) {
+            return { type: 'UNKNOWN', userId };
+        }
+        return {
+            type: 'VIDEO_FRAME',
+            userId,
+            frame,
+            rawByteLength: bytes.byteLength,
+        };
+    } else if (streamType === STREAM_TYPES.VIDEO_CAPABILITIES) {
+        try {
+            const capabilities = JSON.parse(decoder.decode(payload)) as VideoCapabilities;
+            if (capabilities && Array.isArray(capabilities.decode)) {
+                return { type: 'VIDEO_CAPABILITIES', userId, capabilities };
+            }
+        } catch {
+            // Invalid JSON
+        }
+        return { type: 'UNKNOWN', userId };
+    } else if (streamType === STREAM_TYPES.VIDEO_CONFIG) {
+        try {
+            const config = JSON.parse(decoder.decode(payload)) as NegotiatedVideoConfig;
+            if (
+                config &&
+                typeof config.codec === 'string' &&
+                Array.isArray(config.commonDecodeCodecs)
+            ) {
+                return { type: 'VIDEO_CONFIG', config };
+            }
+        } catch {
+            // Invalid JSON
+        }
+        return { type: 'UNKNOWN', userId };
+    } else if (streamType === STREAM_TYPES.VIDEO_KEYFRAME_REQUEST) {
+        return { type: 'VIDEO_KEYFRAME_REQUEST', userId };
     } else if (streamType === STREAM_TYPES.CHAT) {
         if (payload.byteLength < 9) {
             return { type: 'UNKNOWN', userId };

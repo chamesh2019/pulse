@@ -1,118 +1,751 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { createScreenShareMessage, createScreenShareStopMessage, createScreenShareStartMessage } from '@/modules/protocol';
+import { VIDEO_FRAME_FLAGS, VIDEO_PROTOCOL_VERSION } from '@/components/constants';
+import {
+    detectVideoCapabilities,
+    DetectedVideoCapabilities,
+    removeVideoCodecFromCapabilities,
+} from '@/modules/video/capabilities';
+import { WebCodecsVideoEncoder } from '@/modules/video/encoder';
+import {
+    StaticFrameDetector,
+    THUMBNAIL_HEIGHT,
+    THUMBNAIL_WIDTH,
+} from '@/modules/video/frameDiffer';
+import { WebCodecsVideoReceiver } from '@/modules/video/receiver';
+import {
+    defaultFallbackVideoConfig,
+    NegotiatedVideoConfig,
+    selectLocalVideoEncodeCodec,
+    VIDEO_QUALITY_PROFILES,
+    VideoCapabilities,
+    VideoCodecName,
+    VideoFramePacket,
+    VideoQualityPreset,
+    VideoStatsSnapshot,
+    WebCodecsVideoCodecName,
+} from '@/modules/video/types';
+import {
+    createScreenShareMessage,
+    createScreenShareStartMessage,
+    createScreenShareStopMessage,
+    createVideoFrameMessage,
+} from '@/modules/protocol';
 
-export type VideoQuality = 'performance' | 'balance' | 'quality' | 'custom';
+export type VideoQuality = VideoQualityPreset;
 
-interface UseScreenShareProps {
+export interface UseScreenShareProps {
     userId: string;
-    onData: (data: Uint8Array) => void;
+    getIsVideoChannelConnected?: () => boolean;
+    onSendControl: (data: Uint8Array) => boolean;
+    onSendVideo: (data: Uint8Array, isKeyframe?: boolean) => boolean;
+    onVideoCapabilitiesChanged?: (caps: VideoCapabilities) => void;
+    onRequestKeyframe?: () => void;
+    onLocalShareStart?: (mode: 'webcodecs' | 'mse', mimeType: string) => void;
+    onLocalShareStop?: () => void;
+    onLocalMseChunk?: (chunk: Uint8Array) => void;
+    onRenderFrame?: (frame: VideoFrame) => void;
+    onClearCanvas?: () => void;
 }
 
-export function useScreenShare({ userId, onData }: UseScreenShareProps) {
+const MSE_TIMESLICE_MS = 150;
+const MAX_CONSECUTIVE_ENCODE_ERRORS = 3;
+
+interface TrackProcessorConstructor {
+    new (init: { track: MediaStreamTrack }): {
+        readable: ReadableStream<VideoFrame>;
+    };
+}
+
+export function useScreenShare({
+    userId,
+    getIsVideoChannelConnected,
+    onSendControl,
+    onSendVideo,
+    onVideoCapabilitiesChanged,
+    onRequestKeyframe,
+    onLocalShareStart,
+    onLocalShareStop,
+    onLocalMseChunk,
+    onRenderFrame,
+    onClearCanvas,
+}: UseScreenShareProps) {
     const [isSharing, setIsSharing] = useState(false);
-    const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+    const [videoQuality, setVideoQualityState] = useState<VideoQualityPreset>('balance');
+    const [videoStats, setVideoStats] = useState<VideoStatsSnapshot>(() => {
+        const fallback = defaultFallbackVideoConfig();
+        return {
+            mode: fallback.mode,
+            codec: fallback.codec,
+            reason: fallback.reason,
+            width: 0,
+            height: 0,
+            fps: 0,
+            txKbps: 0,
+            rxKbps: 0,
+            txFrames: 0,
+            rxFrames: 0,
+            skippedStaticFrames: 0,
+            droppedBackpressureFrames: 0,
+            droppedOutOfOrderFrames: 0,
+            keyframeRequests: 0,
+            decodeErrors: 0,
+            usingDedicatedChannel: false,
+        };
+    });
+
+    // Callback refs to prevent stale closures inside long-lived capture loops
+    const onSendControlRef = useRef(onSendControl);
+    const onSendVideoRef = useRef(onSendVideo);
+    const onVideoCapabilitiesChangedRef = useRef(onVideoCapabilitiesChanged);
+    const onRequestKeyframeRef = useRef(onRequestKeyframe);
+    const onLocalShareStartRef = useRef(onLocalShareStart);
+    const onLocalShareStopRef = useRef(onLocalShareStop);
+    const onLocalMseChunkRef = useRef(onLocalMseChunk);
+    const onRenderFrameRef = useRef(onRenderFrame);
+    const onClearCanvasRef = useRef(onClearCanvas);
+    const getIsVideoChannelConnectedRef = useRef(getIsVideoChannelConnected);
+
+    useEffect(() => {
+        onSendControlRef.current = onSendControl;
+        onSendVideoRef.current = onSendVideo;
+        onVideoCapabilitiesChangedRef.current = onVideoCapabilitiesChanged;
+        onRequestKeyframeRef.current = onRequestKeyframe;
+        onLocalShareStartRef.current = onLocalShareStart;
+        onLocalShareStopRef.current = onLocalShareStop;
+        onLocalMseChunkRef.current = onLocalMseChunk;
+        onRenderFrameRef.current = onRenderFrame;
+        onClearCanvasRef.current = onClearCanvas;
+        getIsVideoChannelConnectedRef.current = getIsVideoChannelConnected;
+    }, [
+        onSendControl,
+        onSendVideo,
+        onVideoCapabilitiesChanged,
+        onRequestKeyframe,
+        onLocalShareStart,
+        onLocalShareStop,
+        onLocalMseChunk,
+        onRenderFrame,
+        onClearCanvas,
+        getIsVideoChannelConnected,
+    ]);
+
+    // Capabilities & negotiated config refs
+    const detectedCapsPromiseRef = useRef<Promise<DetectedVideoCapabilities> | null>(null);
+    const localCapsRef = useRef<VideoCapabilities | null>(null);
+    const h264AnnexBRef = useRef(false);
+    const roomConfigRef = useRef<NegotiatedVideoConfig>(defaultFallbackVideoConfig());
+    const hasReceivedServerConfigRef = useRef(false);
+    const activeCodecRef = useRef<VideoCodecName>('mse');
+    const qualityRef = useRef<VideoQualityPreset>('balance');
+
+    // Active capture pipeline refs
     const streamRef = useRef<MediaStream | null>(null);
+    const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+    const webCodecsEncoderRef = useRef<WebCodecsVideoEncoder | null>(null);
+    const captureAbortRef = useRef<AbortController | null>(null);
+    const diffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const diffCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+    const staticDetectorRef = useRef<StaticFrameDetector>(new StaticFrameDetector());
+    const receiverRef = useRef<WebCodecsVideoReceiver | null>(null);
+
+    // Telemetry refs
+    const txFramesRef = useRef(0);
+    const txBytesRef = useRef(0);
+    const prevTxBytesRef = useRef(0);
+    const prevRxBytesRef = useRef(0);
+    const prevTxFramesRef = useRef(0);
+    const prevRxFramesRef = useRef(0);
+    const skippedStaticFramesRef = useRef(0);
+    const droppedBackpressureRef = useRef(0);
+    const txWidthRef = useRef(0);
+    const txHeightRef = useRef(0);
+    const consecutiveEncodeErrorsRef = useRef(0);
+    const isSharingRef = useRef(false);
+
+    const ensureCapabilities = useCallback(async (): Promise<VideoCapabilities> => {
+        if (localCapsRef.current) {
+            return localCapsRef.current;
+        }
+        if (!detectedCapsPromiseRef.current) {
+            detectedCapsPromiseRef.current = detectVideoCapabilities();
+        }
+        const detected = await detectedCapsPromiseRef.current;
+        if (!localCapsRef.current) {
+            localCapsRef.current = detected.capabilities;
+            h264AnnexBRef.current = detected.h264AnnexB;
+            if (!hasReceivedServerConfigRef.current) {
+                const bestCodec = detected.capabilities.encode[0] ?? 'mse';
+                roomConfigRef.current = {
+                    version: VIDEO_PROTOCOL_VERSION,
+                    mode: bestCodec === 'mse' ? 'mse' : 'webcodecs',
+                    codec: bestCodec,
+                    commonDecodeCodecs: [...detected.capabilities.decode],
+                    maxWidth: detected.capabilities.maxWidth,
+                    maxHeight: detected.capabilities.maxHeight,
+                    maxBitrate: detected.capabilities.maxBitrate,
+                    reason: 'local-default',
+                };
+                activeCodecRef.current = bestCodec;
+            }
+        }
+        return localCapsRef.current;
+    }, []);
+
+    // Initialize WebCodecs incoming video receiver once
+    useEffect(() => {
+        const receiver = new WebCodecsVideoReceiver({
+            sink: {
+                onFrame: (videoFrame) => {
+                    if (onRenderFrameRef.current) {
+                        onRenderFrameRef.current(videoFrame);
+                    } else {
+                        videoFrame.close();
+                    }
+                },
+                clear: () => {
+                    onClearCanvasRef.current?.();
+                },
+            },
+            onRequestKeyframe: () => {
+                onRequestKeyframeRef.current?.();
+            },
+            onCodecFailure: (failedCodec, err) => {
+                console.warn(
+                    `Persistent WebCodecs video decode errors for ${failedCodec}, downgrading:`,
+                    err
+                );
+                if (localCapsRef.current) {
+                    const updated = removeVideoCodecFromCapabilities(
+                        localCapsRef.current,
+                        failedCodec,
+                        'decode'
+                    );
+                    localCapsRef.current = updated;
+                    onVideoCapabilitiesChangedRef.current?.(updated);
+                }
+            },
+        });
+        receiverRef.current = receiver;
+        void ensureCapabilities();
+
+        return () => {
+            receiver.close();
+            receiverRef.current = null;
+        };
+    }, [ensureCapabilities]);
+
+    // 1-second rolling telemetry snapshot
+    useEffect(() => {
+        const timer = setInterval(() => {
+            const config = roomConfigRef.current;
+            const rxStats = receiverRef.current?.getStats() ?? {
+                activeCodec: null,
+                width: 0,
+                height: 0,
+                rxFrames: 0,
+                rxBytes: 0,
+                droppedOutOfOrderFrames: 0,
+                droppedAwaitingKeyframeFrames: 0,
+                keyframeRequests: 0,
+                decodeErrors: 0,
+            };
+
+            const txBytes = txBytesRef.current;
+            const txDeltaBytes = txBytes - prevTxBytesRef.current;
+            prevTxBytesRef.current = txBytes;
+
+            const rxDeltaBytes = rxStats.rxBytes - prevRxBytesRef.current;
+            prevRxBytesRef.current = rxStats.rxBytes;
+
+            const txFrameDelta = txFramesRef.current - prevTxFramesRef.current;
+            prevTxFramesRef.current = txFramesRef.current;
+
+            const rxFrameDelta = rxStats.rxFrames - prevRxFramesRef.current;
+            prevRxFramesRef.current = rxStats.rxFrames;
+
+            const activeMode =
+                isSharingRef.current
+                    ? activeCodecRef.current === 'mse'
+                        ? 'mse'
+                        : 'webcodecs'
+                    : rxStats.activeCodec
+                      ? 'webcodecs'
+                      : config.mode;
+
+            const displayedCodec = isSharingRef.current
+                ? activeCodecRef.current
+                : (rxStats.activeCodec ?? config.codec);
+
+            setVideoStats({
+                mode: activeMode,
+                codec: displayedCodec,
+                reason: config.reason,
+                width: isSharingRef.current ? txWidthRef.current : rxStats.width,
+                height: isSharingRef.current ? txHeightRef.current : rxStats.height,
+                fps: isSharingRef.current ? txFrameDelta : rxFrameDelta,
+                txKbps: Number(((txDeltaBytes * 8) / 1000).toFixed(1)),
+                rxKbps: Number(((rxDeltaBytes * 8) / 1000).toFixed(1)),
+                txFrames: txFramesRef.current,
+                rxFrames: rxStats.rxFrames,
+                skippedStaticFrames: skippedStaticFramesRef.current,
+                droppedBackpressureFrames: droppedBackpressureRef.current,
+                droppedOutOfOrderFrames: rxStats.droppedOutOfOrderFrames,
+                keyframeRequests: rxStats.keyframeRequests,
+                decodeErrors: rxStats.decodeErrors,
+                usingDedicatedChannel: Boolean(getIsVideoChannelConnectedRef.current?.()),
+            });
+        }, 1000);
+
+        return () => clearInterval(timer);
+    }, []);
+
+    const teardownEncoderPipeline = useCallback(() => {
+        if (captureAbortRef.current) {
+            captureAbortRef.current.abort();
+            captureAbortRef.current = null;
+        }
+        if (webCodecsEncoderRef.current) {
+            webCodecsEncoderRef.current.close();
+            webCodecsEncoderRef.current = null;
+        }
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            try {
+                mediaRecorderRef.current.stop();
+            } catch {
+                // Ignore
+            }
+        }
+        mediaRecorderRef.current = null;
+        staticDetectorRef.current.reset();
+    }, []);
 
     const stopScreenShare = useCallback(() => {
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-            mediaRecorderRef.current.stop();
-        }
+        teardownEncoderPipeline();
 
         if (streamRef.current) {
-            streamRef.current.getTracks().forEach(track => track.stop());
+            streamRef.current.getTracks().forEach((track) => track.stop());
             streamRef.current = null;
         }
 
+        isSharingRef.current = false;
         setIsSharing(false);
-        // Send stop signal
-        setTimeout(() => {
-            onData(createScreenShareStopMessage(userId));
-        }, 100);
-    }, [userId, onData]);
+        onClearCanvasRef.current?.();
+        onLocalShareStopRef.current?.();
+        onSendControlRef.current(createScreenShareStopMessage(userId));
+    }, [teardownEncoderPipeline, userId]);
 
-    const startScreenShare = useCallback(async () => {
-        try {
-            const stream = await navigator.mediaDevices.getDisplayMedia({
-                video: {
-                    width: { ideal: 1920 },
-                    height: { ideal: 1080 },
-                },
-                audio: false
-            });
+    const startMsePipeline = useCallback(
+        (stream: MediaStream) => {
+            teardownEncoderPipeline();
+            activeCodecRef.current = 'mse';
 
-            streamRef.current = stream;
-            setIsSharing(true);
+            const profile = VIDEO_QUALITY_PROFILES[qualityRef.current];
+            const videoTrack = stream.getVideoTracks()[0];
+            if (videoTrack && 'contentHint' in videoTrack) {
+                try {
+                    videoTrack.contentHint = profile.contentHint;
+                } catch {
+                    // Ignore unsupported contentHint
+                }
+            }
 
-            stream.getVideoTracks()[0].onended = () => {
-                stopScreenShare();
-            };
-
-            console.log("Stream started", stream);
-
-            // Codec selection
             const codecs = [
                 'video/webm; codecs="vp9"',
+                'video/webm; codecs="avc1"',
                 'video/webm; codecs="vp8"',
-                'video/webm; codecs="avc1"', // H.264
-                'video/webm' // Fallback
+                'video/webm',
             ];
-
-            let selectedMimeType = "";
-
+            let selectedMimeType = '';
             for (const codec of codecs) {
-                if (MediaRecorder.isTypeSupported(codec)) {
+                if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(codec)) {
                     selectedMimeType = codec;
                     break;
                 }
             }
 
-            if (!selectedMimeType) {
-                console.warn("No supported codecs found in list, letting browser decide default");
-            } else {
-                console.log("Selected Screen Share Codec:", selectedMimeType);
-            }
-
-
-            const options = {
-                mimeType: selectedMimeType,
+            const targetBitrate = Math.min(profile.bitrate, roomConfigRef.current.maxBitrate);
+            const recorderOptions: MediaRecorderOptions = {
+                videoBitsPerSecond: targetBitrate,
+                ...(selectedMimeType ? { mimeType: selectedMimeType } : {}),
             };
 
-            const mediaRecorder = new MediaRecorder(stream, options);
+            const mediaRecorder = new MediaRecorder(stream, recorderOptions);
             mediaRecorderRef.current = mediaRecorder;
 
-            // Send START message with MimeType
-            const usedMimeType = mediaRecorder.mimeType; // Browser might normalize it
-            console.log("Actual Recorder MimeType:", usedMimeType);
-            onData(createScreenShareStartMessage(userId, usedMimeType));
+            const usedMimeType = mediaRecorder.mimeType || selectedMimeType || 'video/webm';
+            onSendControlRef.current(createScreenShareStartMessage(userId, usedMimeType));
+            onLocalShareStartRef.current?.('mse', usedMimeType);
 
             mediaRecorder.ondataavailable = (event) => {
                 if (event.data.size > 0) {
-                    event.data.arrayBuffer().then(buffer => {
-                        const message = createScreenShareMessage(userId, new Uint8Array(buffer));
-                        onData(message);
+                    void event.data.arrayBuffer().then((buffer) => {
+                        const chunk = new Uint8Array(buffer);
+                        const packet = createScreenShareMessage(userId, chunk);
+                        const sent = onSendVideoRef.current(packet, false);
+                        if (sent) {
+                            txFramesRef.current += 1;
+                            txBytesRef.current += packet.byteLength;
+                        } else {
+                            droppedBackpressureRef.current += 1;
+                        }
+                        onLocalMseChunkRef.current?.(chunk);
                     });
                 }
             };
 
-            mediaRecorder.start(500);
+            mediaRecorder.start(MSE_TIMESLICE_MS);
+        },
+        [teardownEncoderPipeline, userId]
+    );
 
+    const startWebCodecsPipeline = useCallback(
+        (initialStream: MediaStream, initialCodec: WebCodecsVideoCodecName) => {
+            const launchWebCodecs = (stream: MediaStream, codec: WebCodecsVideoCodecName) => {
+                teardownEncoderPipeline();
+                activeCodecRef.current = codec;
+                consecutiveEncodeErrorsRef.current = 0;
+
+                const profile = VIDEO_QUALITY_PROFILES[qualityRef.current];
+                const videoTrack = stream.getVideoTracks()[0];
+                if (videoTrack && 'contentHint' in videoTrack) {
+                    try {
+                        videoTrack.contentHint = profile.contentHint;
+                    } catch {
+                        // Ignore
+                    }
+                }
+
+                const abortController = new AbortController();
+                captureAbortRef.current = abortController;
+
+                if (!diffCanvasRef.current && typeof document !== 'undefined') {
+                    const c = document.createElement('canvas');
+                    c.width = THUMBNAIL_WIDTH;
+                    c.height = THUMBNAIL_HEIGHT;
+                    diffCanvasRef.current = c;
+                    diffCtxRef.current = c.getContext('2d', { willReadFrequently: true });
+                }
+
+                const encoder = new WebCodecsVideoEncoder({
+                    codec,
+                    profile,
+                    maxBitrate: roomConfigRef.current.maxBitrate,
+                    h264AnnexB: h264AnnexBRef.current,
+                    onEncoded: (framePacket) => {
+                        if (abortController.signal.aborted) return;
+                        consecutiveEncodeErrorsRef.current = 0;
+
+                        const isKey = (framePacket.flags & VIDEO_FRAME_FLAGS.KEYFRAME) !== 0;
+                        const wire = createVideoFrameMessage(userId, framePacket);
+                        const sent = onSendVideoRef.current(wire, isKey);
+
+                        if (sent) {
+                            txFramesRef.current += 1;
+                            txBytesRef.current += wire.byteLength;
+                            txWidthRef.current = framePacket.width;
+                            txHeightRef.current = framePacket.height;
+                        } else {
+                            droppedBackpressureRef.current += 1;
+                            encoder.requestKeyframe();
+                        }
+                    },
+                    onError: (err) => {
+                        console.error(`WebCodecs video encoder error (${codec}):`, err);
+                        consecutiveEncodeErrorsRef.current += 1;
+                        if (consecutiveEncodeErrorsRef.current >= MAX_CONSECUTIVE_ENCODE_ERRORS) {
+                            if (localCapsRef.current) {
+                                const updated = removeVideoCodecFromCapabilities(
+                                    localCapsRef.current,
+                                    codec,
+                                    'encode'
+                                );
+                                localCapsRef.current = updated;
+                                onVideoCapabilitiesChangedRef.current?.(updated);
+                                const nextCodec = selectLocalVideoEncodeCodec(
+                                    updated,
+                                    roomConfigRef.current
+                                );
+                                if (streamRef.current && isSharingRef.current) {
+                                    if (nextCodec === 'mse') {
+                                        startMsePipeline(streamRef.current);
+                                    } else {
+                                        launchWebCodecs(streamRef.current, nextCodec);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                });
+                webCodecsEncoderRef.current = encoder;
+
+                const modeHeader = `webcodecs:${codec}`;
+                onSendControlRef.current(createScreenShareStartMessage(userId, modeHeader));
+                onLocalShareStartRef.current?.('webcodecs', modeHeader);
+
+                const processFrame = (frame: VideoFrame, nowMs: number) => {
+                    try {
+                        if (abortController.signal.aborted) return;
+
+                        let shouldEncode = true;
+                        const forceKeyframe = encoder.hasPendingKeyframe;
+                        const diffCtx = diffCtxRef.current;
+                        if (diffCtx) {
+                            try {
+                                diffCtx.drawImage(frame, 0, 0, THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT);
+                                const img = diffCtx.getImageData(
+                                    0,
+                                    0,
+                                    THUMBNAIL_WIDTH,
+                                    THUMBNAIL_HEIGHT
+                                );
+                                const decision = staticDetectorRef.current.shouldEncode(
+                                    img.data,
+                                    nowMs,
+                                    forceKeyframe
+                                );
+                                shouldEncode = decision.encode;
+                            } catch {
+                                shouldEncode = true;
+                            }
+                        }
+
+                        if (!shouldEncode) {
+                            skippedStaticFramesRef.current += 1;
+                            return;
+                        }
+
+                        if (onRenderFrameRef.current) {
+                            try {
+                                onRenderFrameRef.current(frame.clone());
+                            } catch {
+                                // Ignore clone errors
+                            }
+                        }
+
+                        encoder.encodeFrame(frame, nowMs);
+                    } finally {
+                        frame.close();
+                    }
+                };
+
+                const TrackProcessor = (
+                    globalThis as unknown as {
+                        MediaStreamTrackProcessor?: TrackProcessorConstructor;
+                    }
+                ).MediaStreamTrackProcessor;
+
+                let lastCapturedAtMs = -Infinity;
+
+                if (TrackProcessor && videoTrack) {
+                    const processor = new TrackProcessor({ track: videoTrack });
+                    const reader = processor.readable.getReader();
+
+                    const pump = async () => {
+                        try {
+                            while (!abortController.signal.aborted) {
+                                const { value: frame, done } = await reader.read();
+                                if (done || !frame) break;
+
+                                const nowMs = performance.now();
+                                const minIntervalMs =
+                                    1000 / VIDEO_QUALITY_PROFILES[qualityRef.current].maxFps;
+
+                                if (
+                                    !encoder.hasPendingKeyframe &&
+                                    nowMs - lastCapturedAtMs < minIntervalMs * 0.85
+                                ) {
+                                    frame.close();
+                                    continue;
+                                }
+                                lastCapturedAtMs = nowMs;
+                                processFrame(frame, nowMs);
+                            }
+                        } catch (err) {
+                            if (!abortController.signal.aborted) {
+                                console.warn('Video capture pump stopped:', err);
+                            }
+                        } finally {
+                            reader.cancel().catch(() => {});
+                        }
+                    };
+                    void pump();
+                } else if (typeof document !== 'undefined' && typeof VideoFrame !== 'undefined') {
+                    const hiddenVideo = document.createElement('video');
+                    hiddenVideo.muted = true;
+                    hiddenVideo.playsInline = true;
+                    hiddenVideo.srcObject = stream;
+                    void hiddenVideo.play().catch(() => {});
+
+                    let intervalId: ReturnType<typeof setInterval> | null = null;
+                    const tick = () => {
+                        if (abortController.signal.aborted) {
+                            if (intervalId) clearInterval(intervalId);
+                            hiddenVideo.srcObject = null;
+                            return;
+                        }
+                        if (hiddenVideo.readyState < 2 || hiddenVideo.videoWidth === 0) return;
+
+                        const nowMs = performance.now();
+                        const minIntervalMs =
+                            1000 / VIDEO_QUALITY_PROFILES[qualityRef.current].maxFps;
+                        if (
+                            !encoder.hasPendingKeyframe &&
+                            nowMs - lastCapturedAtMs < minIntervalMs * 0.85
+                        ) {
+                            return;
+                        }
+                        lastCapturedAtMs = nowMs;
+                        const frame = new VideoFrame(hiddenVideo, {
+                            timestamp: Math.round(nowMs * 1000),
+                        });
+                        processFrame(frame, nowMs);
+                    };
+
+                    intervalId = setInterval(tick, 33);
+                    abortController.signal.addEventListener('abort', () => {
+                        if (intervalId) clearInterval(intervalId);
+                        hiddenVideo.srcObject = null;
+                    });
+                } else {
+                    startMsePipeline(stream);
+                }
+            };
+
+            launchWebCodecs(initialStream, initialCodec);
+        },
+        [startMsePipeline, teardownEncoderPipeline, userId]
+    );
+
+    const startScreenShare = useCallback(async () => {
+        try {
+            const caps = await ensureCapabilities();
+            const profile = VIDEO_QUALITY_PROFILES[qualityRef.current];
+            const roomCfg = roomConfigRef.current;
+
+            const stream = await navigator.mediaDevices.getDisplayMedia({
+                video: {
+                    width: { ideal: Math.min(profile.maxWidth, roomCfg.maxWidth) },
+                    height: { ideal: Math.min(profile.maxHeight, roomCfg.maxHeight) },
+                    frameRate: { ideal: profile.maxFps, max: profile.maxFps },
+                },
+                audio: false,
+            });
+
+            streamRef.current = stream;
+            isSharingRef.current = true;
+            setIsSharing(true);
+
+            const videoTrack = stream.getVideoTracks()[0];
+            if (videoTrack) {
+                videoTrack.onended = () => {
+                    stopScreenShare();
+                };
+            }
+
+            const selectedCodec = selectLocalVideoEncodeCodec(caps, roomCfg);
+            if (selectedCodec === 'mse') {
+                startMsePipeline(stream);
+            } else {
+                startWebCodecsPipeline(stream, selectedCodec);
+            }
         } catch (err) {
-            console.error("Error starting screen share:", err);
+            console.error('Error starting screen share:', err);
+            isSharingRef.current = false;
             setIsSharing(false);
         }
-    }, [userId, onData]);
+    }, [ensureCapabilities, startMsePipeline, startWebCodecsPipeline, stopScreenShare]);
+
+    const applyRoomVideoConfig = useCallback(
+        (config: NegotiatedVideoConfig) => {
+            hasReceivedServerConfigRef.current = true;
+            roomConfigRef.current = config;
+
+            const localCaps = localCapsRef.current;
+            const nextCodec: VideoCodecName = localCaps
+                ? selectLocalVideoEncodeCodec(localCaps, config)
+                : config.codec;
+
+            // Hot-swap active screen share pipeline seamlessly if room capabilities changed
+            if (isSharingRef.current && streamRef.current && nextCodec !== activeCodecRef.current) {
+                if (nextCodec === 'mse') {
+                    startMsePipeline(streamRef.current);
+                } else {
+                    startWebCodecsPipeline(streamRef.current, nextCodec);
+                }
+            } else if (!isSharingRef.current) {
+                activeCodecRef.current = nextCodec;
+            }
+        },
+        [startMsePipeline, startWebCodecsPipeline]
+    );
+
+    const setVideoQuality = useCallback((nextQuality: VideoQualityPreset) => {
+        qualityRef.current = nextQuality;
+        setVideoQualityState(nextQuality);
+
+        const profile = VIDEO_QUALITY_PROFILES[nextQuality];
+        if (webCodecsEncoderRef.current) {
+            webCodecsEncoderRef.current.updateProfile(profile, roomConfigRef.current.maxBitrate);
+        }
+        if (streamRef.current) {
+            const track = streamRef.current.getVideoTracks()[0];
+            if (track) {
+                if ('contentHint' in track) {
+                    try {
+                        track.contentHint = profile.contentHint;
+                    } catch {
+                        // Ignore
+                    }
+                }
+                void track
+                    .applyConstraints({
+                        width: { ideal: Math.min(profile.maxWidth, roomConfigRef.current.maxWidth) },
+                        height: {
+                            ideal: Math.min(profile.maxHeight, roomConfigRef.current.maxHeight),
+                        },
+                        frameRate: { ideal: profile.maxFps, max: profile.maxFps },
+                    })
+                    .catch(() => {});
+            }
+        }
+    }, []);
+
+    const handleKeyframeRequest = useCallback(() => {
+        webCodecsEncoderRef.current?.requestKeyframe();
+    }, []);
+
+    const feedIncomingVideoFrame = useCallback(
+        (frame: VideoFramePacket, rawByteLength?: number) => {
+            receiverRef.current?.receiveFrame(frame, rawByteLength);
+        },
+        []
+    );
+
+    const resetVideoReceiver = useCallback(() => {
+        receiverRef.current?.reset();
+    }, []);
 
     useEffect(() => {
         return () => {
+            teardownEncoderPipeline();
             if (streamRef.current) {
-                streamRef.current.getTracks().forEach(t => t.stop());
+                streamRef.current.getTracks().forEach((t) => t.stop());
+                streamRef.current = null;
             }
         };
-    }, []);
+    }, [teardownEncoderPipeline]);
 
     return {
         isSharing,
         startScreenShare,
-        stopScreenShare
+        stopScreenShare,
+        videoQuality,
+        setVideoQuality,
+        getVideoCapabilities: ensureCapabilities,
+        applyRoomVideoConfig,
+        handleKeyframeRequest,
+        feedIncomingVideoFrame,
+        resetVideoReceiver,
+        videoStats,
     };
 }
