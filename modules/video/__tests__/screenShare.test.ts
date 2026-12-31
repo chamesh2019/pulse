@@ -269,6 +269,36 @@ describe('static-frame skipping detector', () => {
         const forced = detector.shouldEncode(edited, 4060, true);
         expect(forced.encode).toBe(true);
     });
+
+    it('detects tiny cursor/caret moves and subtle dark-mode typing/hover edits while ignoring +-2 YUV rounding noise', () => {
+        const detector = new StaticFrameDetector({ maxStaticIntervalMs: 2000 });
+        const darkScreen = createSolidRgba(24, 26, 32);
+
+        // Initial frame encodes
+        expect(detector.shouldEncode(darkScreen, 0).encode).toBe(true);
+
+        // Minor +-2 rounding noise across a small region still counts as static
+        const noisyStatic = darkScreen.slice();
+        for (let p = 0; p < 50; p++) {
+            noisyStatic[p * 4] = 26; // +2
+            noisyStatic[p * 4 + 1] = 25; // -1
+        }
+        expect(detector.shouldEncode(noisyStatic, 100).encode).toBe(false);
+
+        // Single-cell cursor / caret blink (1 thumbnail pixel with delta 24) wakes immediately
+        const cursorMoved = darkScreen.slice();
+        cursorMoved[100 * 4] = 48; // +24
+        expect(detector.shouldEncode(cursorMoved, 200).encode).toBe(true);
+
+        // Subtle dark-mode hover or small typing edit (3 thumbnail pixels with delta 6) wakes immediately
+        const subtleHover = cursorMoved.slice();
+        for (let p = 300; p < 303; p++) {
+            subtleHover[p * 4] = 30; // +6
+            subtleHover[p * 4 + 1] = 32; // +6
+            subtleHover[p * 4 + 2] = 38; // +6
+        }
+        expect(detector.shouldEncode(subtleHover, 300).encode).toBe(true);
+    });
 });
 
 describe('WebCodecs video capabilities, encoder, and receiver', () => {
